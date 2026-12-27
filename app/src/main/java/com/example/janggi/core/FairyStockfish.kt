@@ -1,0 +1,116 @@
+package com.example.janggi.core
+
+import java.io.File
+
+data class NativePv(
+    val multiPv: Int,
+    val depth: Int,
+    val scoreCp: Int,
+    val mateIn: Int?,
+    val firstMoveUci: String,
+    val pvUci: String
+)
+
+/**
+ * Fairy-Stockfish (janggimodern + janggi-9991472750de.nnue) JNI 브리지.
+ */
+object FairyStockfish {
+    @Volatile
+    private var loaded = false
+
+    @Volatile
+    private var initialized = false
+
+    fun ensureLoaded(explicitLibPath: String? = null): Boolean {
+        if (loaded) return true
+        synchronized(this) {
+            if (loaded) return true
+            try {
+                if (explicitLibPath != null && File(explicitLibPath).exists()) {
+                    System.load(explicitLibPath)
+                } else {
+                    System.loadLibrary("fairystockfish")
+                }
+                loaded = true
+            } catch (_: Throwable) {
+                loaded = false
+            }
+            return loaded
+        }
+    }
+
+    fun init(nnuePath: String, threads: Int = 4, hashMb: Int = 64, explicitLibPath: String? = null): Boolean {
+        if (!ensureLoaded(explicitLibPath)) return false
+        synchronized(this) {
+            val ok = nativeInit(nnuePath, threads, hashMb)
+            initialized = ok
+            return ok
+        }
+    }
+
+    fun isReady(): Boolean = loaded && initialized
+
+    fun newGame() {
+        if (isReady()) nativeNewGame()
+    }
+
+    fun stop() {
+        if (loaded) nativeStop()
+    }
+
+    fun search(
+        fen: String,
+        historyMoves: List<String> = emptyList(),
+        banMoves: Collection<String> = emptyList(),
+        multiPv: Int = 4,
+        moveTimeMs: Int = 2000,
+        maxDepth: Int = 0
+    ): List<NativePv> {
+        if (!isReady()) return emptyList()
+        val raw = nativeSearch(
+            fen,
+            historyMoves.joinToString(" "),
+            banMoves.joinToString(" "),
+            multiPv,
+            moveTimeMs,
+            maxDepth
+        )
+        if (raw.isBlank()) return emptyList()
+        val out = ArrayList<NativePv>(multiPv)
+        for (line in raw.lines()) {
+            if (line.isBlank()) continue
+            val cols = line.split('\t')
+            if (cols.size < 4) continue
+            val mpv = cols[0].toIntOrNull() ?: continue
+            val depth = cols[1].toIntOrNull() ?: 1
+            val scoreParts = cols[2].trim().split(' ')
+            var cp = 0
+            var mate: Int? = null
+            if (scoreParts.size >= 2) {
+                val v = scoreParts[1].toIntOrNull() ?: 0
+                if (scoreParts[0] == "mate") {
+                    mate = v
+                    cp = if (v >= 0) 30000 - v * 10 else -30000 - v * 10
+                } else {
+                    cp = v
+                }
+            }
+            val firstMove = cols[3].trim()
+            val pv = if (cols.size >= 5) cols[4].trim() else firstMove
+            out.add(NativePv(mpv, depth, cp, mate, firstMove, pv))
+        }
+        return out.sortedBy { it.multiPv }
+    }
+
+    private external fun nativeInit(nnuePath: String, threads: Int, hashMb: Int): Boolean
+    private external fun nativeNewGame()
+    private external fun nativeStop()
+    private external fun nativeSearch(
+        fen: String,
+        historyMoves: String,
+        banMoves: String,
+        multiPv: Int,
+        moveTimeMs: Int,
+        maxDepth: Int
+    ): String
+}

@@ -30,11 +30,17 @@ class MainActivity : ComponentActivity() {
         fun button(t: String, a: () -> Unit) = Button(this).apply { text = t; setOnClickListener { a() } }
         root.addView(TextView(this).apply {
             textSize = 15f
-            text = "장기 추천 (연습/AI 대전용)\n\n" +
-                "사용법\n1) 오버레이 권한 허용\n2) 시작 → 화면 캡처 허용\n3) 모노몹 장기 화면(초기 배치든 대국 중간이든)을 띄우면 " +
-                "보드 위치·기물·내 진영을 자동으로 인식하고, 캡처된 시점의 판에서 내 최선수를 계산해 표시합니다.\n" +
-                "(초록 원 = 출발, 분홍 원 = 도착)\n\n" +
-                "인식이 이상하면 알림의 '다시 인식'을 누르세요.\n"
+            text = "장기 추천 v3 — 프로 9단 포진 북 + NNUE 초고수 엔진\n\n" +
+                "탑재 기능\n" +
+                "• 대한장기협회 프로 기보 2,435국(명인전·국수전·KBS장기왕전 등) 기반 5,915국면 프로 9단 포진 북\n" +
+                "• Fairy-Stockfish 장기 전용 신경망(janggi-9991472750de.nnue) 네이티브 수읽기\n" +
+                "• 동일수·동일국면 3회 반복 금지 자동 추적 및 회피\n" +
+                "• 1순위(빨간색) · 2순위(주황색) 동시 화살표 및 평가값 표시\n\n" +
+                "사용법\n" +
+                "1) 오버레이 권한 허용\n" +
+                "2) 시작 → 화면 캡처 허용\n" +
+                "3) 장기 화면(초기 배치·대국 중간 모두 가능)을 켜 두면 자동 인식 후 1순위(빨강)·2순위(주황) 추천수를 표시합니다.\n" +
+                "   새 판에서 다시 잡으려면 알림의 '다시 인식'을 누르세요.\n"
         })
         root.addView(button("1. 오버레이 권한 설정") {
             startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
@@ -52,7 +58,7 @@ class MainActivity : ComponentActivity() {
             startService(Intent(this, CaptureService::class.java).setAction(CaptureService.ACTION_STOP))
         })
         root.addView(TextView(this).apply {
-            text = "\n※ 사람과의 온라인 대국 중 사용은 상대에게 불공정하며 약관 위반일 수 있습니다. 연습/AI 대전/복기용으로만 사용하세요."
+            text = "\n※ 연습·AI 대전·복기 연구용으로 사용하세요."
             textSize = 13f
         })
         setContentView(ScrollView(this).apply { addView(root) })

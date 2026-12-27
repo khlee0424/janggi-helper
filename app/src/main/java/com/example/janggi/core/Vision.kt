@@ -339,7 +339,7 @@ object Vision {
             val col = ((c.cx - grid.x0) / grid.dx).roundToInt(); val row = ((c.cy - grid.y0) / grid.dy).roundToInt()
             if (col in 0..8 && row in 0..9 && abs(c.cx - grid.cx(col)) <= 0.3f * grid.dx && abs(c.cy - grid.cy(row)) <= 0.3f * grid.dy) ok++
         }
-        if (ok < comps.size * 0.85f) return Pair(null, "격자 검증 실패 ($ok/${comps.size})")
+        if (ok < 2 || ok < comps.size * 0.70f) return Pair(null, "격자 검증 실패 ($ok/${comps.size})")
         return Pair(grid, "")
     }
 

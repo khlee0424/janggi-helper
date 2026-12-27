@@ -11,6 +11,7 @@ import android.content.pm.ServiceInfo
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.RectF
 import android.hardware.display.DisplayManager
@@ -26,9 +27,14 @@ import android.os.Looper
 import android.view.View
 import android.view.WindowManager
 import com.example.janggi.core.*
+import java.io.File
 import java.util.concurrent.Executors
 import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.hypot
 import kotlin.math.min
+import kotlin.math.sin
 
 /** MediaProjection 이미지를 복사 없이 읽는 Frame (RGBA_8888) */
 private class ImageFrame(image: Image) : Frame {
@@ -46,39 +52,238 @@ private class ImageFrame(image: Image) : Frame {
     }
 }
 
-private class Suggestion(val from: Int, val to: Int, val text: String)
+private data class MoveVisual(
+    val rank: Int,       // 1 = 빨간색(1순위), 2 = 주황색(2순위)
+    val from: Int,
+    val to: Int,
+    val isPass: Boolean,
+    val label: String
+)
+
+private class OverlayState(
+    val moves: List<MoveVisual>,
+    val note: String
+)
 
 private class OverlayView(ctx: Context) : View(ctx) {
     var grid: Grid? = null
-    var suggestion: Suggestion? = null
+    var state: OverlayState? = null
     var status: String = ""
+
     private val loc = IntArray(2)
-    private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
-    private val txt = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; textSize = 15f * resources.displayMetrics.scaledDensity }
-    private val bg = Paint().apply { color = 0xCC000000.toInt() }
+    private val dp = resources.displayMetrics.density
+    private val sp = resources.displayMetrics.scaledDensity
+
+    // 1순위 = 선명한 빨간색, 2순위 = 선명한 주황색
+    private val COLOR_RANK1 = Color.rgb(255, 32, 32)
+    private val COLOR_RANK2 = Color.rgb(255, 148, 0)
+
+    private val outlineStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0xCC000000.toInt()
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val mainStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    private val badgeText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        isFakeBoldText = true
+        textAlign = Paint.Align.CENTER
+    }
+    private val bannerText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textSize = 13.5f * sp
+        isFakeBoldText = true
+    }
+    private val bannerBg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xDD101014.toInt()
+    }
+    private val keepClearPath = Path()
+    private val arrowPath = Path()
 
     override fun onDraw(canvas: Canvas) {
         getLocationOnScreen(loc)
         canvas.translate(-loc[0].toFloat(), -loc[1].toFloat())
         val g = grid
-        val s = suggestion
-        var banner = status
-        if (g != null && s != null) {
-            val rad = 0.46f * min(g.dx, g.dy)
-            ring.strokeWidth = 0.12f * min(g.dx, g.dy)
-            ring.color = Color.rgb(0, 200, 0)
-            canvas.drawCircle(g.cx(s.from % 9), g.cy(s.from / 9), rad, ring)
-            ring.color = Color.rgb(255, 40, 160)
-            canvas.drawCircle(g.cx(s.to % 9), g.cy(s.to / 9), rad, ring)
-            banner = s.text
+        val st = state
+
+        if (g != null && st != null && st.moves.isNotEmpty()) {
+            val cell = min(g.dx, g.dy)
+            // 모든 교차점 중심(반지름 0.37*cell)을 클리핑 제외해 MediaProjection 재캡처 시 자기 간섭을 0%로 차단
+            keepClearPath.reset()
+            val safeRad = 0.37f * cell
+            for (r in 0..9) {
+                for (c in 0..8) {
+                    keepClearPath.addCircle(g.cx(c), g.cy(r), safeRad, Path.Direction.CW)
+                }
+            }
+
+            canvas.save()
+            canvas.clipOutPath(keepClearPath)
+
+            val m1 = st.moves.firstOrNull { it.rank == 1 }
+            val m2 = st.moves.firstOrNull { it.rank == 2 }
+            val sameFrom = (m1 != null && m2 != null && m1.from == m2.from)
+            val sameTo = (m1 != null && m2 != null && m1.to == m2.to)
+
+            // 2순위(주황색)를 먼저 그리고 1순위(빨간색)를 위에 그려 가독성 확보
+            if (m2 != null) {
+                drawRecommendation(canvas, g, m2, COLOR_RANK2, sameFrom, sameTo)
+            }
+            if (m1 != null) {
+                drawRecommendation(canvas, g, m1, COLOR_RANK1, sameFrom, sameTo)
+            }
+            canvas.restore()
+
+            drawMultiLineBanner(canvas, g, st)
+            return
         }
-        if (banner.isNotEmpty()) {
-            val y = (g?.let { it.y0 - it.dy * 1.2f } ?: 160f)
-            val w = txt.measureText(banner)
-            val rect = RectF(20f, y - txt.textSize * 1.3f, w + 60f, y + txt.textSize * 0.6f)
-            canvas.drawRoundRect(rect, 20f, 20f, bg)
-            canvas.drawText(banner, 40f, y, txt)
+
+        if (status.isNotEmpty()) {
+            drawSingleBanner(canvas, g, status)
         }
+    }
+
+    private fun drawRecommendation(
+        canvas: Canvas,
+        g: Grid,
+        mv: MoveVisual,
+        color: Int,
+        sameFrom: Boolean,
+        sameTo: Boolean
+    ) {
+        val cell = min(g.dx, g.dy)
+        val fx = g.cx(mv.from % 9)
+        val fy = g.cy(mv.from / 9)
+        val tx = g.cx(mv.to % 9)
+        val ty = g.cy(mv.to / 9)
+
+        val baseRad = 0.455f * cell
+        val fromRad = if (sameFrom && mv.rank == 2) baseRad * 1.13f else baseRad
+        val toRad = if (sameTo && mv.rank == 2) baseRad * 1.13f else baseRad
+        val strokeW = (if (mv.rank == 1) 0.105f else 0.088f) * cell
+
+        // 1) 출발 칸 원 + 도착 칸 원 (검은 외곽선 + 색상 본선)
+        outlineStroke.strokeWidth = strokeW + 2.5f * dp
+        mainStroke.strokeWidth = strokeW
+        mainStroke.color = color
+
+        canvas.drawCircle(fx, fy, fromRad, outlineStroke)
+        canvas.drawCircle(fx, fy, fromRad, mainStroke)
+
+        if (!mv.isPass) {
+            canvas.drawCircle(tx, ty, toRad, outlineStroke)
+            canvas.drawCircle(tx, ty, toRad, mainStroke)
+
+            // 2) 출발 원 바깥에서 도착 원 바깥까지 방향 화살표
+            val dx = tx - fx
+            val dy = ty - fy
+            val dist = hypot(dx, dy)
+            if (dist > fromRad + toRad + 4f) {
+                val ux = dx / dist
+                val uy = dy / dist
+                // 같은 경로에 겹치지 않도록 2순위는 아주 살짝 평행 오프셋
+                val perpX = if (sameFrom && sameTo) -uy * 0.06f * cell else 0f
+                val perpY = if (sameFrom && sameTo) ux * 0.06f * cell else 0f
+
+                val sx = fx + ux * fromRad + perpX
+                val sy = fy + uy * fromRad + perpY
+                val headLen = 0.24f * cell
+                val ex = tx - ux * (toRad + headLen * 0.72f) + perpX
+                val ey = ty - uy * (toRad + headLen * 0.72f) + perpY
+                val tipX = tx - ux * (toRad * 0.92f) + perpX
+                val tipY = ty - uy * (toRad * 0.92f) + perpY
+
+                outlineStroke.strokeWidth = strokeW * 0.85f + 2.5f * dp
+                mainStroke.strokeWidth = strokeW * 0.85f
+                canvas.drawLine(sx, sy, ex, ey, outlineStroke)
+                canvas.drawLine(sx, sy, ex, ey, mainStroke)
+
+                val angle = atan2(dy, dx)
+                val wing = 0.48f
+                arrowPath.reset()
+                arrowPath.moveTo(tipX, tipY)
+                arrowPath.lineTo(
+                    (tipX - headLen * cos(angle - wing)).toFloat(),
+                    (tipY - headLen * sin(angle - wing)).toFloat()
+                )
+                arrowPath.lineTo(
+                    (tipX - headLen * cos(angle + wing)).toFloat(),
+                    (tipY - headLen * sin(angle + wing)).toFloat()
+                )
+                arrowPath.close()
+
+                outlineStroke.strokeWidth = 2.5f * dp
+                canvas.drawPath(arrowPath, outlineStroke)
+                fillPaint.color = color
+                canvas.drawPath(arrowPath, fillPaint)
+            }
+        }
+
+        // 3) 도착 칸 모서리(교차점 사이 빈 공간)에 "1" / "2" 순위 배지 표시
+        val badgeR = 0.16f * cell
+        val cornerSignY = if (sameTo && mv.rank == 2) 1f else -1f
+        val bx = (tx + 0.46f * g.dx).coerceIn(badgeR + 4f, width - badgeR - 4f)
+        val by = ty + cornerSignY * 0.46f * g.dy
+        fillPaint.color = 0xDD000000.toInt()
+        canvas.drawCircle(bx, by, badgeR + 1.5f * dp, fillPaint)
+        fillPaint.color = color
+        canvas.drawCircle(bx, by, badgeR, fillPaint)
+        badgeText.textSize = badgeR * 1.35f
+        val textOffset = (badgeText.descent() + badgeText.ascent()) / 2f
+        canvas.drawText(mv.rank.toString(), bx, by - textOffset, badgeText)
+    }
+
+    private fun drawMultiLineBanner(canvas: Canvas, g: Grid, st: OverlayState) {
+        val lineH = bannerText.textSize * 1.42f
+        val lines = ArrayList<Pair<Int, String>>(3)
+        for (mv in st.moves) {
+            val c = if (mv.rank == 1) COLOR_RANK1 else COLOR_RANK2
+            lines.add(c to mv.label)
+        }
+        if (st.note.isNotEmpty()) {
+            lines.add(Color.LTGRAY to st.note)
+        }
+
+        val dotR = bannerText.textSize * 0.34f
+        var maxW = 0f
+        for ((_, text) in lines) {
+            val w = bannerText.measureText(text)
+            if (w > maxW) maxW = w
+        }
+
+        val padX = 14f * dp
+        val padY = 8f * dp
+        val boxH = lines.size * lineH + padY * 1.6f
+        val boxW = maxW + padX * 2 + dotR * 3.5f
+        // 보드 최상단 기물(0행)과 절대 겹치지 않도록 0행 위쪽 여백 영역에 배치
+        val bottomY = (g.y0 - 0.62f * g.dy).coerceAtLeast(boxH + 12f * dp)
+        val topY = (bottomY - boxH).coerceAtLeast(8f * dp)
+        val rect = RectF(14f * dp, topY, (14f * dp + boxW).coerceAtMost(width - 10f * dp), topY + boxH)
+        canvas.drawRoundRect(rect, 12f * dp, 12f * dp, bannerBg)
+
+        for ((i, pair) in lines.withIndex()) {
+            val (dotColor, text) = pair
+            val baseY = rect.top + padY + (i + 0.82f) * lineH
+            fillPaint.color = dotColor
+            canvas.drawCircle(rect.left + padX, baseY - bannerText.textSize * 0.34f, dotR, fillPaint)
+            canvas.drawText(text, rect.left + padX + dotR * 2.4f, baseY, bannerText)
+        }
+    }
+
+    private fun drawSingleBanner(canvas: Canvas, g: Grid?, msg: String) {
+        val y = (g?.let { it.y0 - it.dy * 0.9f } ?: (72f * dp)).coerceAtLeast(44f * dp)
+        val w = bannerText.measureText(msg)
+        val rect = RectF(14f * dp, y - bannerText.textSize * 1.35f, w + 46f * dp, y + bannerText.textSize * 0.6f)
+        canvas.drawRoundRect(rect, 12f * dp, 12f * dp, bannerBg)
+        canvas.drawText(msg, 28f * dp, y, bannerText)
     }
 }
 
@@ -88,6 +293,8 @@ class CaptureService : Service() {
         const val ACTION_STOP = "stop"
         const val ACTION_REDETECT = "redetect"
         private const val CH = "janggi"
+        private const val NNUE_ASSET = "janggi-9991472750de.nnue"
+        private const val BOOK_ASSET = "pro_book.txt"
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -95,6 +302,7 @@ class CaptureService : Service() {
     private lateinit var work: Handler
     private val engineExec = Executors.newSingleThreadExecutor()
     private val engine = Engine()
+    private val repetitionTracker = RepetitionTracker()
 
     private var projection: MediaProjection? = null
     private var display: VirtualDisplay? = null
@@ -111,17 +319,23 @@ class CaptureService : Service() {
     private var stable: IntArray? = null
     private var searchGen = 0
 
+    @Volatile
+    private var engineInitialized = false
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_START -> start(intent)
             ACTION_REDETECT -> if (::work.isInitialized) {
-                info = null; stable = null; candidate = null
+                FairyStockfish.stop()
+                info = null; stable = null; candidate = null; fails = 0
+                repetitionTracker.reset()
+                FairyStockfish.newGame()
                 setStatus("보드를 다시 찾는 중...")
                 work.post { process() }
             }
-            ACTION_STOP -> { stopSelf() }
+            ACTION_STOP -> stopSelf()
         }
         return START_NOT_STICKY
     }
@@ -129,21 +343,45 @@ class CaptureService : Service() {
     private fun notification(): Notification {
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(NotificationChannel(CH, "장기 추천", NotificationManager.IMPORTANCE_LOW))
-        fun pi(a: String) = PendingIntent.getService(this, a.hashCode(), Intent(this, CaptureService::class.java).setAction(a),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        fun pi(a: String) = PendingIntent.getService(
+            this, a.hashCode(), Intent(this, CaptureService::class.java).setAction(a),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
         return Notification.Builder(this, CH)
             .setSmallIcon(android.R.drawable.ic_menu_view)
-            .setContentTitle("장기 추천 실행 중")
-            .setContentText("장기 화면을 켜 두면 자동으로 분석합니다")
+            .setContentTitle("장기 추천 실행 중 (프로기보 + NNUE)")
+            .setContentText("1순위 빨간색 · 2순위 주황색으로 자동 추천합니다")
             .addAction(Notification.Action.Builder(null, "다시 인식", pi(ACTION_REDETECT)).build())
             .addAction(Notification.Action.Builder(null, "정지", pi(ACTION_STOP)).build())
             .build()
+    }
+
+    private fun initSuperEngineAsync() {
+        engineExec.execute {
+            try {
+                ProBook.ensureLoaded { assets.open(BOOK_ASSET) }
+                val nnueFile = File(filesDir, NNUE_ASSET)
+                if (!nnueFile.exists() || nnueFile.length() < 1_000_000L) {
+                    assets.open(NNUE_ASSET).use { inp ->
+                        nnueFile.outputStream().use { out -> inp.copyTo(out) }
+                    }
+                }
+                val cores = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+                FairyStockfish.init(nnueFile.absolutePath, threads = cores, hashMb = 64)
+            } catch (_: Throwable) {
+                // 실패 시 내장 합법수 Multi-PV 엔진 + 프로 포진 북으로 자동 폴백
+            } finally {
+                engineInitialized = true
+                if (::work.isInitialized) work.post { process() }
+            }
+        }
     }
 
     private fun start(intent: Intent) {
         startForeground(1, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
         thread = HandlerThread("janggi-work").also { it.start() }
         work = Handler(thread.looper)
+
         val code = intent.getIntExtra("code", 0)
         @Suppress("DEPRECATION")
         val data = intent.getParcelableExtra<Intent>("data") ?: return stopSelf()
@@ -153,15 +391,20 @@ class CaptureService : Service() {
         mp.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() { main.post { stopSelf() } }
         }, main)
+
         val b = getSystemService(WindowManager::class.java).currentWindowMetrics.bounds
         val w = b.width(); val h = b.height()
-        val r = ImageReader.newInstance(w, h, android.graphics.PixelFormat.RGBA_8888, 3)
+        val r = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3)
         reader = r
-        display = mp.createVirtualDisplay("janggi", w, h, resources.displayMetrics.densityDpi,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, r.surface, null, null)
+        display = mp.createVirtualDisplay(
+            "janggi", w, h, resources.displayMetrics.densityDpi,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, r.surface, null, null
+        )
         r.setOnImageAvailableListener({
-            // 프레임이 들어오면 잠시 뒤 처리 (연속 프레임은 한 번으로 합침)
-            if (!pending) { pending = true; work.postDelayed({ pending = false; process() }, 400) }
+            if (!pending) {
+                pending = true
+                work.postDelayed({ pending = false; process() }, 380)
+            }
         }, work)
 
         val prefs = getSharedPreferences("cfg", Context.MODE_PRIVATE)
@@ -170,22 +413,27 @@ class CaptureService : Service() {
         main.post {
             val v = OverlayView(this)
             v.grid = info?.grid
-            v.status = "장기 화면을 분석합니다..."
+            v.status = "초고수 엔진(프로기보+NNUE) 준비 중..."
             val lp = WindowManager.LayoutParams(
-                WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                 PixelFormat.TRANSLUCENT
             )
             lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
             wm!!.addView(v, lp)
             overlay = v
         }
+
+        initSuperEngineAsync()
     }
 
     private fun setStatus(s: String) = main.post {
-        overlay?.apply { status = s; suggestion = null; visibility = View.VISIBLE; invalidate() }
+        overlay?.apply { status = s; state = null; visibility = View.VISIBLE; invalidate() }
     }
 
     private fun latestFrame(): Frame? {
@@ -195,15 +443,17 @@ class CaptureService : Service() {
     }
 
     private fun process() {
+        if (!engineInitialized) return
         val frame = latestFrame() ?: return
         val prefs = getSharedPreferences("cfg", Context.MODE_PRIVATE)
-        // 1) 보드 격자 자동 검출 (초기 배치/중반 무관: 보드의 선과 기물 위치를 사용)
+
+        // 1) 보드 격자 자동 검출
         var gi = info
         if (gi == null) {
             val (g, err) = Vision.detectGrid(frame)
             if (g == null) {
-                setStatus(err)
-                work.postDelayed({ process() }, 2000)
+                if (stable == null) setStatus(err)
+                work.postDelayed({ process() }, 1800)
                 return
             }
             gi = GridInfo(frame.width, frame.height, g, Vision.RF)
@@ -211,49 +461,120 @@ class CaptureService : Service() {
             prefs.edit().putString("grid", gi.serialize()).apply()
             main.post { overlay?.grid = g }
         }
-        // 2) 기물 인식 (내장 템플릿)
+
+        // 2) 기물 인식 (일시적 팝업·착수 애니메이션 중에는 기존 격자와 반복수 히스토리를 보존)
         val (rec, rf) = Vision.recognize(frame, gi)
         val board = rec.board
         if (board == null) {
             candidate = null
-            if (++fails >= 4) { info = null; fails = 0 }  // 계속 실패하면 격자부터 다시 검출
+            fails++
+            if (fails >= 10) {
+                // 화면 레이아웃이 실제로 바뀌었을 가능성만 확인하고, 유효한 새 격자가 잡힐 때만 교체
+                val (newGrid, _) = Vision.detectGrid(frame)
+                if (newGrid != null) {
+                    info = GridInfo(frame.width, frame.height, newGrid, Vision.RF)
+                    prefs.edit().putString("grid", info!!.serialize()).apply()
+                    main.post { overlay?.grid = newGrid }
+                }
+                fails = 0
+            }
             work.postDelayed({ process() }, 600)
             if (stable == null) setStatus(rec.err)
             return
         }
+
         fails = 0
-        if (rf != gi.rf) { info = GridInfo(gi.w, gi.h, gi.grid, rf); prefs.edit().putString("grid", info!!.serialize()).apply() }
-        // 3) 캡처 시점의 판이 두 번 연속 같으면 확정
-        if (candidate != null && candidate!!.contentEquals(board)) candidateCount++ else { candidate = board; candidateCount = 1 }
-        if (candidateCount < 2) { work.postDelayed({ process() }, 450); return }
+        if (rf != gi.rf) {
+            info = GridInfo(gi.w, gi.h, gi.grid, rf)
+            prefs.edit().putString("grid", info!!.serialize()).apply()
+        }
+
+        // 3) 연속 두 프레임 동일 국면이면 확정
+        if (candidate != null && candidate!!.contentEquals(board)) {
+            candidateCount++
+        } else {
+            candidate = board
+            candidateCount = 1
+        }
+        if (candidateCount < 2) {
+            work.postDelayed({ process() }, 420)
+            return
+        }
         if (stable != null && stable!!.contentEquals(board)) return
-        val turn = Turn.infer(stable, board)
+
         stable = board
         val mine = rec.bottom
-        recommend(board, mine, info!!, if (turn == -mine) "상대 차례·참고" else if (turn == 0) "" else "")
+        val snap = repetitionTracker.observe(board, mine, mine)
+        val noteParts = ArrayList<String>(2)
+        if (snap.inferredTurn == -mine) noteParts.add("상대 차례·미리보기")
+        if (snap.bannedUciMoves.isNotEmpty()) noteParts.add("반복수 자동제외 ${snap.bannedUciMoves.size}수")
+        recommend(board, mine, snap, noteParts.joinToString(" · "))
     }
 
-    private fun recommend(board: IntArray, side: Int, gi: GridInfo, note: String) {
+    private fun recommend(
+        board: IntArray,
+        side: Int,
+        snap: RepetitionTracker.StateSnapshot,
+        note: String
+    ) {
         val gen = ++searchGen
-        setStatus("계산 중...")
+        FairyStockfish.stop()
+        setStatus("초고수 수읽기 중...")
         engineExec.execute {
-            val res = engine.search(Position(board.copyOf(), side), side, 2500)
+            val topMoves = engine.searchTopMoves(
+                position = Position(board.copyOf(), side),
+                side = side,
+                timeMs = 2000L,
+                topK = 2,
+                anchorFen = snap.anchorFen,
+                uciHistory = snap.uciHistory,
+                bannedUciMoves = snap.bannedUciMoves
+            )
             if (gen != searchGen) return@execute
-            if (res == null) { setStatus("둘 수 있는 수가 없습니다"); return@execute }
-            val from = moveFrom(res.move); val to = moveTo(res.move)
-            val name = PIECE_NAMES[abs(board[from])]
-            val cap = if (board[to] != 0) " (잡기: ${PIECE_NAMES[abs(board[to])]})" else ""
-            val text = "추천: $name ${coord(from, side)}→${coord(to, side)}$cap  평가 ${"%+.1f".format(res.score / 10.0)}" +
-                (if (note.isNotEmpty()) "  [$note]" else "")
-            main.post { overlay?.apply { suggestion = Suggestion(from, to, text); visibility = View.VISIBLE; invalidate() } }
+            if (topMoves.isEmpty()) {
+                setStatus("둘 수 있는 합법수가 없습니다")
+                return@execute
+            }
+
+            val visuals = topMoves.map { cand ->
+                val rankName = if (cand.rank == 1) "1순위" else "2순위"
+                val moveDesc = if (cand.isPass) {
+                    "한수 쉼"
+                } else {
+                    val pName = PIECE_NAMES[abs(board[cand.from])]
+                    val cap = if (board[cand.to] != 0) "(잡기:${PIECE_NAMES[abs(board[cand.to])]})" else ""
+                    "$pName ${coord(cand.from)}→${coord(cand.to)}$cap"
+                }
+                val meta = if (cand.proGames > 0) {
+                    "프로기보 ${cand.proGames}국"
+                } else {
+                    "${cand.depth}수읽기"
+                }
+                val label = "$rankName: $moveDesc  ${cand.formattedScore()} [$meta]"
+                MoveVisual(
+                    rank = cand.rank,
+                    from = cand.from,
+                    to = cand.to,
+                    isPass = cand.isPass,
+                    label = label
+                )
+            }
+            main.post {
+                overlay?.apply {
+                    state = OverlayState(visuals, note)
+                    visibility = View.VISIBLE
+                    invalidate()
+                }
+            }
         }
     }
 
-    /** 내 쪽 기준 좌표: 내 쪽에서 몇 번째 줄(1~10), 왼쪽에서 몇 번째 칸(1~9) */
-    private fun coord(idx: Int, bottom: Int) = "${10 - idx / 9}줄 ${idx % 9 + 1}열"
+    /** 내 쪽 기준 좌표: 내 쪽에서 몇 번째 줄(1~10), 왼쪽에서 몇 번째 열(1~9) */
+    private fun coord(idx: Int) = "${10 - idx / 9}줄${idx % 9 + 1}열"
 
     override fun onDestroy() {
         searchGen++
+        FairyStockfish.stop()
         main.post { overlay?.let { runCatching { wm?.removeView(it) } }; overlay = null }
         display?.release(); reader?.close(); held?.close()
         projection?.stop()

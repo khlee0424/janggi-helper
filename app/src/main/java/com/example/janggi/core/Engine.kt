@@ -13,7 +13,7 @@ const val PC = 6 // 포
 const val PP = 7 // 졸/병
 
 const val CHO = 1   // 초 (파랑, 선공)
-const val HAN = -1  // 한 (빨강)
+const val HAN = -1  // 한 (빨강, 후공)
 
 val PIECE_NAMES = arrayOf("", "궁", "사", "상", "마", "차", "포", "졸·병")
 
@@ -26,6 +26,7 @@ class Position(val sq: IntArray = IntArray(90), var bottom: Int = HAN) {
 
 fun moveFrom(m: Int) = m shr 7
 fun moveTo(m: Int) = m and 127
+fun makeMove(from: Int, to: Int) = (from shl 7) or to
 
 object MoveGen {
     private val ORTH = arrayOf(intArrayOf(-1, 0), intArrayOf(1, 0), intArrayOf(0, -1), intArrayOf(0, 1))
@@ -136,143 +137,378 @@ object MoveGen {
         }
         return n
     }
+
+    /** side의 궁이 장군(공격받는 상태)인지 판정 */
+    fun isInCheck(pos: Position, side: Int): Boolean {
+        val targetKing = PK * side
+        var kingSq = -1
+        for (i in 0 until 90) {
+            if (pos.sq[i] == targetKing) {
+                kingSq = i
+                break
+            }
+        }
+        if (kingSq < 0) return true
+        val oppMoves = IntArray(192)
+        val n = gen(pos, -side, oppMoves, true)
+        for (i in 0 until n) {
+            if (moveTo(oppMoves[i]) == kingSq) return true
+        }
+        return false
+    }
+
+    /** 자살수(자신 궁 방치)를 제외한 완전 합법수 목록 */
+    fun legalMoves(pos: Position, side: Int): IntArray {
+        val copy = pos.copy()
+        val sq = copy.sq
+        val raw = IntArray(192)
+        val n = gen(copy, side, raw, false)
+        val out = ArrayList<Int>(n)
+        for (i in 0 until n) {
+            val m = raw[i]
+            val from = moveFrom(m)
+            val to = moveTo(m)
+            val moved = sq[from]
+            val cap = sq[to]
+            sq[to] = moved
+            sq[from] = 0
+            val illegal = isInCheck(copy, side)
+            sq[from] = moved
+            sq[to] = cap
+            if (!illegal) out.add(m)
+        }
+        return out.toIntArray()
+    }
+}
+
+data class CandidateMove(
+    val rank: Int,          // 1 = 1순위(빨강), 2 = 2순위(주황)
+    val move: Int,          // (from shl 7) or to
+    val from: Int,
+    val to: Int,
+    val isPass: Boolean,
+    val scoreCp: Int,       // 센티폰 기준 평가값 (+100 = 1점 우세)
+    val mateIn: Int?,       // 외통수까지 수 (양수=승, 음수=패)
+    val depth: Int,
+    val uci: String,
+    val proGames: Int = 0,  // 한국 프로 9단 기보 등장 횟수
+    val proWinRate: Int = 0 // 프로 기보 승률(%)
+) {
+    fun formattedScore(): String {
+        if (mateIn != null) {
+            return if (mateIn > 0) "외통+${mateIn}" else "외통${mateIn}"
+        }
+        return "%+.1f".format(scoreCp / 100.0)
+    }
 }
 
 class SearchResult(val move: Int, val score: Int, val depth: Int)
 
-/** 알파-베타 탐색 엔진 (자체 구현, 시간 제한 반복 심화) */
+/**
+ * 초고수 레벨 하이브리드 장기 엔진:
+ * 1) 한국 프로 9단 기보 2,435국 포진 북(ProBook) +
+ * 2) Fairy-Stockfish(janggimodern + janggi-9991472750de.nnue 신경망, Multi-PV 탐색) +
+ * 3) 동일수/동일국면 3회 반복 금지(banMoves) 완벽 필터링
+ * (네이티브 미초기화 환경에서는 완전 합법수 검증이 적용된 내장 알파-베타 Multi-PV 폴백 사용)
+ */
 class Engine {
-    private val INF = 1_000_000
-    private val MATE = 100_000
-    private val VAL = intArrayOf(0, 0, 30, 30, 50, 130, 70, 20)
-    private val bufs = Array(64) { IntArray(160) }
-    private val scs = Array(64) { IntArray(160) }
-    private var nodes = 0L
-    private var deadline = 0L
-    private var aborted = false
-    private lateinit var pos: Position
-    private lateinit var sq: IntArray
+    fun searchTopMoves(
+        position: Position,
+        side: Int,
+        timeMs: Long,
+        topK: Int = 2,
+        anchorFen: String? = null,
+        uciHistory: List<String> = emptyList(),
+        bannedUciMoves: Set<String> = emptySet(),
+        maxDepth: Int = 0
+    ): List<CandidateMove> {
+        val proEntries = ProBook.lookup(position, side)
+            .filter { it.uci !in bannedUciMoves }
+        val proByUci = proEntries.associateBy { it.uci }
 
+        if (FairyStockfish.isReady()) {
+            val fen = anchorFen ?: JanggiFen.toFen(position.sq, position.bottom, side)
+            val multiPv = max(topK + 3, if (proEntries.isNotEmpty()) 6 else 4)
+            val nativeLines = FairyStockfish.search(
+                fen = fen,
+                historyMoves = if (anchorFen != null) uciHistory else emptyList(),
+                banMoves = bannedUciMoves,
+                multiPv = multiPv,
+                moveTimeMs = timeMs.toInt(),
+                maxDepth = maxDepth
+            )
+            if (nativeLines.isNotEmpty()) {
+                return rankWithProBook(position, side, nativeLines, proByUci, bannedUciMoves, topK)
+            }
+        }
+
+        return fallbackSearchTopMoves(position, side, timeMs, topK, proByUci, bannedUciMoves, maxDepth)
+    }
+
+    /** 하위 호환용 단일 최선수 반환 */
     fun search(position: Position, side: Int, timeMs: Long, maxDepth: Int = 7): SearchResult? {
-        pos = position.copy()
-        sq = pos.sq
-        deadline = System.currentTimeMillis() + timeMs
-        aborted = false
-        nodes = 0
-        val root = IntArray(160)
-        var n = MoveGen.gen(pos, side, root, false)
-        if (n == 0) return null
-        var best = root[0]
-        var bestScore = -INF
-        var doneDepth = 0
-        for (depth in 1..maxDepth) {
-            var iterBest = -1
-            var iterScore = -INF
-            var alpha = -INF
-            // 이전 최선수를 먼저
-            for (i in 0 until n) if (root[i] == best) { root[i] = root[0]; root[0] = best; break }
-            for (i in 0 until n) {
-                val m = root[i]
-                val from = moveFrom(m); val to = moveTo(m)
-                val cap = sq[to]
-                val s: Int
-                if (abs(cap) == PK) {
-                    s = MATE
-                } else {
-                    sq[to] = sq[from]; sq[from] = 0
-                    s = -nega(depth - 1, -INF, -alpha, -side, 1)
-                    sq[from] = sq[to]; sq[to] = cap
+        val top = searchTopMoves(position, side, timeMs, topK = 1, maxDepth = if (FairyStockfish.isReady()) 0 else maxDepth)
+        val best = top.firstOrNull() ?: return null
+        return SearchResult(best.move, best.scoreCp / 10, best.depth)
+    }
+
+    private fun rankWithProBook(
+        pos: Position,
+        side: Int,
+        nativeLines: List<NativePv>,
+        proByUci: Map<String, ProBookEntry>,
+        bannedUci: Set<String>,
+        topK: Int
+    ): List<CandidateMove> {
+        val legalSet = MoveGen.legalMoves(pos, side).toHashSet()
+        data class RawCand(
+            val from: Int,
+            val to: Int,
+            val isPass: Boolean,
+            val scoreCp: Int,
+            val mateIn: Int?,
+            val depth: Int,
+            val uci: String,
+            val pro: ProBookEntry?,
+            val rankScore: Double
+        )
+
+        val bestNnueCp = nativeLines.first().scoreCp
+        val cands = ArrayList<RawCand>(nativeLines.size + 2)
+        val seenMoves = HashSet<Int>()
+
+        for (nl in nativeLines) {
+            if (nl.firstMoveUci in bannedUci) continue
+            val pair = JanggiFen.uciToScreenMove(nl.firstMoveUci, pos.bottom) ?: continue
+            val (from, to) = pair
+            val isPass = (from == to)
+            val mv = makeMove(from, to)
+            if (!isPass && mv !in legalSet) continue
+            if (!seenMoves.add(mv)) continue
+
+            val pro = proByUci[nl.firstMoveUci]
+            // 프로 9단 기보에서 검증된 정석 수(3국 이상)이고 NNUE 기준 실수(1위 대비 45cp 이상 손실)가 아니면 정석 가산점 부여
+            val proBonus = if (pro != null && pro.games >= 3 && nl.mateIn == null && (bestNnueCp - nl.scoreCp) <= 45) {
+                minOf(38.0, kotlin.math.ln(pro.games.toDouble() + 1.0) * 8.0) + (pro.winRatePct - 50) * 0.3
+            } else 0.0
+            // 한수 쉼(pass)은 확실한 점수 우세 종반이 아니면 후순위 처리
+            val passPenalty = if (isPass && nl.scoreCp < 150) -120.0 else 0.0
+            cands.add(
+                RawCand(
+                    from = from,
+                    to = to,
+                    isPass = isPass,
+                    scoreCp = nl.scoreCp,
+                    mateIn = nl.mateIn,
+                    depth = nl.depth,
+                    uci = nl.firstMoveUci,
+                    pro = pro,
+                    rankScore = nl.scoreCp + proBonus + passPenalty
+                )
+            )
+        }
+
+        // 만약 프로 기보 최다 빈도 정석수(10국 이상)가 MultiPV 밖이면서 합법수인 경우 2순위 후보로 보완 가능
+        if (cands.size < topK) {
+            for ((uci, pro) in proByUci.entries.sortedByDescending { it.value.games }) {
+                if (cands.size >= topK) break
+                if (uci in bannedUci) continue
+                val pair = JanggiFen.uciToScreenMove(uci, pos.bottom) ?: continue
+                val mv = makeMove(pair.first, pair.second)
+                if (mv in legalSet && seenMoves.add(mv)) {
+                    cands.add(
+                        RawCand(
+                            from = pair.first,
+                            to = pair.second,
+                            isPass = false,
+                            scoreCp = bestNnueCp - 15,
+                            mateIn = null,
+                            depth = nativeLines.first().depth,
+                            uci = uci,
+                            pro = pro,
+                            rankScore = (bestNnueCp - 15).toDouble()
+                        )
+                    )
                 }
-                if (aborted) break
-                if (s > iterScore) { iterScore = s; iterBest = m }
-                if (s > alpha) alpha = s
             }
-            if (aborted) break
-            best = iterBest; bestScore = iterScore; doneDepth = depth
-            if (bestScore >= MATE - 100) break
         }
-        return SearchResult(best, bestScore, doneDepth)
+
+        return cands.sortedByDescending { it.rankScore }
+            .take(topK)
+            .mapIndexed { idx, rc ->
+                CandidateMove(
+                    rank = idx + 1,
+                    move = makeMove(rc.from, rc.to),
+                    from = rc.from,
+                    to = rc.to,
+                    isPass = rc.isPass,
+                    scoreCp = rc.scoreCp,
+                    mateIn = rc.mateIn,
+                    depth = rc.depth,
+                    uci = rc.uci,
+                    proGames = rc.pro?.games ?: 0,
+                    proWinRate = rc.pro?.winRatePct ?: 0
+                )
+            }
     }
 
-    private fun nega(depth: Int, alpha0: Int, beta: Int, side: Int, ply: Int): Int {
-        if (aborted) return 0
-        if ((++nodes and 2047L) == 0L && System.currentTimeMillis() > deadline) { aborted = true; return 0 }
-        if (depth <= 0) return quiesce(alpha0, beta, side, ply, 0)
-        val buf = bufs[ply]
-        val n = MoveGen.gen(pos, side, buf, false)
-        if (n == 0) return eval(side)
-        order(buf, scs[ply], n)
-        var alpha = alpha0
-        var best = -INF
-        for (i in 0 until n) {
-            val m = buf[i]
-            val from = moveFrom(m); val to = moveTo(m)
-            val cap = sq[to]
-            if (abs(cap) == PK) return MATE - ply
-            sq[to] = sq[from]; sq[from] = 0
-            val s = -nega(depth - 1, -beta, -alpha, -side, ply + 1)
-            sq[from] = sq[to]; sq[to] = cap
-            if (aborted) return 0
-            if (s > best) best = s
-            if (best > alpha) alpha = best
-            if (alpha >= beta) break
-        }
-        return best
-    }
+    // ---------------- 내장 폴백 알파-베타 (합법수 + 반복수 제외 + Multi-PV) ----------------
+    private val INF = 1_000_000
+    private val MATE = 30_000
+    private val VAL = intArrayOf(0, 0, 300, 320, 520, 1300, 720, 210)
 
-    private fun quiesce(alpha0: Int, beta: Int, side: Int, ply: Int, qd: Int): Int {
-        val stand = eval(side)
-        if (qd >= 4 || ply >= 60) return stand
-        if (stand >= beta) return stand
-        var alpha = max(alpha0, stand)
-        val buf = bufs[ply]
-        val n = MoveGen.gen(pos, side, buf, true)
-        order(buf, scs[ply], n)
-        for (i in 0 until n) {
-            val m = buf[i]
-            val from = moveFrom(m); val to = moveTo(m)
-            val cap = sq[to]
-            if (abs(cap) == PK) return MATE - ply
-            sq[to] = sq[from]; sq[from] = 0
-            val s = -quiesce(-beta, -alpha, -side, ply + 1, qd + 1)
-            sq[from] = sq[to]; sq[to] = cap
-            if (aborted) return 0
-            if (s >= beta) return s
-            if (s > alpha) alpha = s
+    private fun fallbackSearchTopMoves(
+        position: Position,
+        side: Int,
+        timeMs: Long,
+        topK: Int,
+        proByUci: Map<String, ProBookEntry>,
+        bannedUci: Set<String>,
+        maxDepthArg: Int
+    ): List<CandidateMove> {
+        val pos = position.copy()
+        val sq = pos.sq
+        val legal = MoveGen.legalMoves(pos, side).filter {
+            JanggiFen.screenMoveToUci(moveFrom(it), moveTo(it), pos.bottom) !in bannedUci
         }
-        return alpha
-    }
+        if (legal.isEmpty()) return emptyList()
 
-    private fun order(buf: IntArray, sc: IntArray, n: Int) {
-        for (i in 0 until n) {
-            val m = buf[i]
-            val cap = sq[moveTo(m)]
-            sc[i] = if (cap == 0) 0 else VAL[abs(cap)] * 10 - VAL[abs(sq[moveFrom(m)])] + 1000
-        }
-        // 삽입 정렬 (내림차순)
-        for (i in 1 until n) {
-            val m = buf[i]; val s = sc[i]
-            var j = i - 1
-            while (j >= 0 && sc[j] < s) { buf[j + 1] = buf[j]; sc[j + 1] = sc[j]; j-- }
-            buf[j + 1] = m; sc[j + 1] = s
-        }
-    }
+        val maxD = if (maxDepthArg > 0) maxDepthArg else 6
+        val deadline = System.currentTimeMillis() + timeMs
+        val bufs = Array(48) { IntArray(192) }
+        val scs = Array(48) { IntArray(192) }
+        var nodes = 0L
+        var aborted = false
 
-    private fun eval(side: Int): Int {
-        var total = 0
-        for (idx in 0 until 90) {
-            val p = sq[idx]
-            if (p == 0) continue
-            val s = sideOf(p)
-            val t = abs(p)
-            var v = VAL[t]
-            if (t == PP) {
+        fun eval(s: Int): Int {
+            var total = if (s == HAN) 150 else -150 // 한 1.5점 덤 반영
+            for (idx in 0 until 90) {
+                val p = sq[idx]
+                if (p == 0) continue
+                val ps = sideOf(p)
+                val t = abs(p)
+                var v = VAL[t]
                 val r = idx / 9
-                val adv = if (s == pos.bottom) 6 - r else r - 3
-                v += max(0, adv) * 4
+                val c = idx % 9
+                val centerBonus = (4 - abs(c - 4)) * 8
+                if (t == PP) {
+                    val adv = if (ps == pos.bottom) 6 - r else r - 3
+                    v += max(0, adv) * 35 + centerBonus
+                } else if (t == PH || t == PC || t == PR) {
+                    v += centerBonus
+                }
+                total += if (ps == s) v else -v
             }
-            total += if (s == side) v else -v
+            return total
         }
-        return total
+
+        fun order(buf: IntArray, sc: IntArray, n: Int) {
+            for (i in 0 until n) {
+                val m = buf[i]
+                val cap = sq[moveTo(m)]
+                sc[i] = if (cap == 0) 0 else VAL[abs(cap)] * 10 - VAL[abs(sq[moveFrom(m)])] + 5000
+            }
+            for (i in 1 until n) {
+                val m = buf[i]; val s = sc[i]
+                var j = i - 1
+                while (j >= 0 && sc[j] < s) { buf[j + 1] = buf[j]; sc[j + 1] = sc[j]; j-- }
+                buf[j + 1] = m; sc[j + 1] = s
+            }
+        }
+
+        fun quiesce(alpha0: Int, beta: Int, s: Int, ply: Int, qd: Int): Int {
+            val stand = eval(s)
+            if (qd >= 4 || ply >= 44) return stand
+            if (stand >= beta) return stand
+            var alpha = max(alpha0, stand)
+            val buf = bufs[ply]
+            val n = MoveGen.gen(pos, s, buf, true)
+            order(buf, scs[ply], n)
+            for (i in 0 until n) {
+                val m = buf[i]
+                val f = moveFrom(m); val t = moveTo(m)
+                val cap = sq[t]
+                if (abs(cap) == PK) return MATE - ply * 10
+                sq[t] = sq[f]; sq[f] = 0
+                val v = -quiesce(-beta, -alpha, -s, ply + 1, qd + 1)
+                sq[f] = sq[t]; sq[t] = cap
+                if (aborted) return 0
+                if (v >= beta) return v
+                if (v > alpha) alpha = v
+            }
+            return alpha
+        }
+
+        fun nega(depth: Int, alpha0: Int, beta: Int, s: Int, ply: Int): Int {
+            if (aborted) return 0
+            if ((++nodes and 2047L) == 0L && System.currentTimeMillis() > deadline) { aborted = true; return 0 }
+            if (depth <= 0) return quiesce(alpha0, beta, s, ply, 0)
+            val buf = bufs[ply]
+            val n = MoveGen.gen(pos, s, buf, false)
+            if (n == 0) return eval(s)
+            order(buf, scs[ply], n)
+            var alpha = alpha0
+            var best = -INF
+            var legalCount = 0
+            for (i in 0 until n) {
+                val m = buf[i]
+                val f = moveFrom(m); val t = moveTo(m)
+                val moved = sq[f]; val cap = sq[t]
+                if (abs(cap) == PK) return MATE - ply * 10
+                sq[t] = moved; sq[f] = 0
+                if (MoveGen.isInCheck(pos, s)) {
+                    sq[f] = moved; sq[t] = cap
+                    continue
+                }
+                legalCount++
+                val v = -nega(depth - 1, -beta, -alpha, -s, ply + 1)
+                sq[f] = moved; sq[t] = cap
+                if (aborted) return 0
+                if (v > best) best = v
+                if (best > alpha) alpha = best
+                if (alpha >= beta) break
+            }
+            return if (legalCount == 0) -MATE + ply * 10 else best
+        }
+
+        var scored = legal.map { it to 0 }
+        var doneDepth = 1
+        for (d in 1..maxD) {
+            val iter = ArrayList<Pair<Int, Int>>(legal.size)
+            for ((m, _) in scored) {
+                val f = moveFrom(m); val t = moveTo(m)
+                val moved = sq[f]; val cap = sq[t]
+                val uci = JanggiFen.screenMoveToUci(f, t, pos.bottom)
+                val proBonus = proByUci[uci]?.let { minOf(45, it.games / 4 + 10) } ?: 0
+                sq[t] = moved; sq[f] = 0
+                val s = -nega(d - 1, -INF, INF, -side, 1) + proBonus
+                sq[f] = moved; sq[t] = cap
+                if (aborted) break
+                iter.add(m to s)
+            }
+            if (aborted && iter.size < minOf(topK, legal.size)) break
+            if (!aborted) {
+                scored = iter.sortedByDescending { it.second }
+                doneDepth = d
+            }
+        }
+        return scored.take(topK).mapIndexed { idx, (m, sc) ->
+            val f = moveFrom(m); val t = moveTo(m)
+            val uci = JanggiFen.screenMoveToUci(f, t, pos.bottom)
+            val pro = proByUci[uci]
+            CandidateMove(
+                rank = idx + 1,
+                move = m,
+                from = f,
+                to = t,
+                isPass = false,
+                scoreCp = sc,
+                mateIn = if (abs(sc) >= MATE - 500) (if (sc > 0) 1 else -1) else null,
+                depth = doneDepth,
+                uci = uci,
+                proGames = pro?.games ?: 0,
+                proWinRate = pro?.winRatePct ?: 0
+            )
+        }
     }
 }

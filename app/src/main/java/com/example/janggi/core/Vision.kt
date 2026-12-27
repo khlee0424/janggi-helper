@@ -1,0 +1,384 @@
+package com.example.janggi.core
+
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+interface Frame {
+    val width: Int
+    val height: Int
+    /** ARGB */
+    fun pixel(x: Int, y: Int): Int
+}
+
+class ArrayFrame(override val width: Int, override val height: Int, private val px: IntArray) : Frame {
+    override fun pixel(x: Int, y: Int) = px[y * width + x]
+}
+
+private fun red(p: Int) = (p shr 16) and 255
+private fun grn(p: Int) = (p shr 8) and 255
+private fun blu(p: Int) = p and 255
+
+object Px {
+    fun isGray(p: Int): Boolean {
+        val r = red(p); val g = grn(p); val b = blu(p)
+        val mx = max(r, max(g, b)); val mn = min(r, min(g, b))
+        return mx - mn < 40 && mn > 135
+    }
+    fun isTan(p: Int): Boolean {
+        val r = red(p); val g = grn(p); val b = blu(p)
+        return r > 165 && g > 120 && r - b > 60 && g - b > 25 && g * 100 > r * 55
+    }
+    fun isRedInk(p: Int): Boolean {
+        val r = red(p); val g = grn(p); val b = blu(p)
+        return r > b + 50 && g * 100 < r * 55
+    }
+    fun isBlueInk(p: Int): Boolean {
+        val r = red(p); val g = grn(p); val b = blu(p)
+        return b > r + 25 && b > g + 15
+    }
+    fun isDark(p: Int): Boolean = max(red(p), max(grn(p), blu(p))) < 110
+    /** 얼굴(회색) 대비 어두운 정도 0..1 — 안티앨리어싱/해상도 변화에 둔감하도록 연속값 사용 */
+    fun inkness(p: Int): Float {
+        if (isTan(p)) return 0f
+        val m = min(red(p), min(grn(p), blu(p)))
+        return ((215 - m) / 110f).coerceIn(0f, 1f)
+    }
+    fun softRed(p: Int) = red(p) > grn(p) + 45 && red(p) > blu(p) + 45
+    fun softBlue(p: Int) = blu(p) > red(p) + 20 && blu(p) > grn(p) + 15
+    fun isInk(p: Int) = isRedInk(p) || isBlueInk(p) || isDark(p)
+}
+
+class Grid(val x0: Float, val y0: Float, val dx: Float, val dy: Float) {
+    fun cx(c: Int) = x0 + c * dx
+    fun cy(r: Int) = y0 + r * dy
+}
+
+const val FEAT_N = 12
+
+fun templateKey(side: Int, type: Int) = (if (side == CHO) 0 else 1) * 8 + type
+
+/** 자동 감지된 보드 격자 + 인식에 쓴 반지름 비율 */
+class GridInfo(val w: Int, val h: Int, val grid: Grid, val rf: Float) {
+    fun serialize() = "${w},${h},${grid.x0},${grid.y0},${grid.dx},${grid.dy},$rf"
+
+    companion object {
+        fun parse(s: String): GridInfo? = try {
+            val t = s.trim().split(",")
+            GridInfo(t[0].toInt(), t[1].toInt(), Grid(t[2].toFloat(), t[3].toFloat(), t[4].toFloat(), t[5].toFloat()), t[6].toFloat())
+        } catch (e: Exception) { null }
+    }
+}
+
+class Recognition(val board: IntArray?, val bottom: Int, val totalDist: Float, val err: String)
+
+object Layouts {
+    /** setup: 열 1,2,6,7 의 상(E)/마(H) 배치 4글자. 예: "EHEH" */
+    fun initial(topSetup: String, bottomSetup: String, bottom: Int): IntArray {
+        val b = IntArray(90)
+        val top = -bottom
+        fun side(isTop: Boolean, setup: String, s: Int) {
+            val back = if (isTop) 0 else 9
+            val king = if (isTop) 1 else 8
+            val can = if (isTop) 2 else 7
+            val paw = if (isTop) 3 else 6
+            fun put(r: Int, c: Int, t: Int) { b[r * 9 + c] = t * s }
+            fun eh(ch: Char) = if (ch == 'E') PE else PH
+            put(back, 0, PR); put(back, 8, PR)
+            put(back, 1, eh(setup[0])); put(back, 2, eh(setup[1]))
+            put(back, 6, eh(setup[2])); put(back, 7, eh(setup[3]))
+            put(back, 3, PA); put(back, 5, PA)
+            put(king, 4, PK)
+            put(can, 1, PC); put(can, 7, PC)
+            for (c in 0..8 step 2) put(paw, c, PP)
+        }
+        side(true, topSetup, top)
+        side(false, bottomSetup, bottom)
+        return b
+    }
+}
+
+private class Comp(val cx: Float, val cy: Float, val w: Int, val h: Int)
+
+object Vision {
+    /** 셀 중심 주변 원형 영역에서 특징 추출. 반환: 특징벡터, 파랑/빨강 잉크 수 */
+    private fun disc(f: Frame, cx: Float, cy: Float, rad: Float, feat: FloatArray?, votes: IntArray?) {
+        val n = FEAT_N
+        val step = 2 * rad / n
+        for (j in 0 until n) for (i in 0 until n) {
+            var cnt = 0f
+            for (sj in 0..2) for (si in 0..2) {
+                val x = cx - rad + (i + (si + 0.5f) / 3f) * step
+                val y = cy - rad + (j + (sj + 0.5f) / 3f) * step
+                val dx = x - cx; val dy = y - cy
+                if (dx * dx + dy * dy > rad * rad) continue
+                val xi = x.roundToInt(); val yi = y.roundToInt()
+                if (xi < 0 || yi < 0 || xi >= f.width || yi >= f.height) continue
+                val p = f.pixel(xi, yi)
+                val v = Px.inkness(p)
+                if (v > 0f) {
+                    cnt += v
+                    if (votes != null && v > 0.35f) { if (Px.softBlue(p)) votes[0]++ else if (Px.softRed(p)) votes[1]++ }
+                }
+            }
+            if (feat != null) feat[j * n + i] = cnt / 9f
+        }
+    }
+
+    const val RF = 0.28f
+    private fun radius(g: Grid, rf: Float) = rf * min(g.dx, g.dy)
+
+    fun isPresent(f: Frame, g: Grid, r: Int, c: Int): Boolean {
+        val rad = 0.2f * min(g.dx, g.dy)
+        var tan = 0; var tot = 0
+        val cx = g.cx(c); val cy = g.cy(r)
+        var y = -rad
+        while (y <= rad) {
+            var x = -rad
+            while (x <= rad) {
+                if (x * x + y * y <= rad * rad) {
+                    val xi = (cx + x).roundToInt(); val yi = (cy + y).roundToInt()
+                    if (xi in 0 until f.width && yi in 0 until f.height) {
+                        tot++
+                        if (Px.isTan(f.pixel(xi, yi))) tan++
+                    }
+                }
+                x += max(1f, rad / 6)
+            }
+            y += max(1f, rad / 6)
+        }
+        return tot > 0 && tan < 0.4f * tot
+    }
+
+    fun feature(f: Frame, g: Grid, r: Int, c: Int, rf: Float = RF): Pair<FloatArray, Int> {
+        val feat = FloatArray(FEAT_N * FEAT_N)
+        val votes = IntArray(2)
+        disc(f, g.cx(c), g.cy(r), radius(g, rf), feat, votes)
+        val side = if (votes[0] + votes[1] < 6) 0 else if (votes[0] > votes[1]) CHO else HAN
+        return Pair(feat, side)
+    }
+
+    private fun dist(a: FloatArray, b: FloatArray): Float {
+        var s = 0f
+        for (i in a.indices) { val d = a[i] - b[i]; s += d * d }
+        return s
+    }
+
+    /** 내장 템플릿 허용 거리 (제곱합) */
+    const val THR = 7f
+
+    private fun recognizeWith(f: Frame, g: Grid, rf: Float): Recognition {
+        val tpl = Builtin.templates
+        val board = IntArray(90)
+        var total = 0f
+        for (r in 0..9) for (c in 0..8) {
+            if (!isPresent(f, g, r, c)) continue
+            val (feat, side) = feature(f, g, r, c, rf)
+            if (side == 0) return Recognition(null, 0, 0f, "기물 색 판별 실패 ($r,$c)")
+            var bestT = 0; var bestD = Float.MAX_VALUE
+            for (t in 1..7) {
+                val tm = tpl[templateKey(side, t)] ?: continue
+                val d = dist(feat, tm)
+                if (d < bestD) { bestD = d; bestT = t }
+            }
+            if (bestT == 0 || bestD > THR) return Recognition(null, 0, 0f, "기물 인식 실패 ($r,$c)")
+            board[r * 9 + c] = bestT * side
+            total += bestD
+        }
+        var kc = -1; var kh = -1
+        var nc = 0; var nh = 0
+        for (i in 0 until 90) { if (board[i] == PK) { kc = i / 9; nc++ }; if (board[i] == -PK) { kh = i / 9; nh++ } }
+        if (nc != 1 || nh != 1) return Recognition(null, 0, 0f, "궁 인식 이상 (애니메이션 중?)")
+        // 아래쪽 진영 = 5행 이상에 궁이 있는 쪽
+        val bottom = if (kc >= 5 && kh < 5) CHO else if (kh >= 5 && kc < 5) HAN else return Recognition(null, 0, 0f, "궁 위치 이상")
+        return Recognition(board, bottom, total, "")
+    }
+
+    /** 반지름 비율을 바꿔 보며 가장 잘 맞는 결과를 선택. hint 가 있으면 먼저 시도 */
+    fun recognize(f: Frame, info: GridInfo): Pair<Recognition, Float> {
+        val cands = ArrayList<Float>()
+        cands.add(info.rf)
+        for (x in floatArrayOf(0.28f, 0.24f, 0.32f, 0.21f, 0.36f)) if (x != info.rf) cands.add(x)
+        var best: Recognition? = null; var bestRf = info.rf
+        var lastErr: Recognition? = null
+        for ((i, rf) in cands.withIndex()) {
+            val r = recognizeWith(f, info.grid, rf)
+            if (r.board == null) { lastErr = lastErr ?: r; if (i == 0) lastErr = r; continue }
+            if (i == 0) return Pair(r, rf)  // 기존 설정이 통과하면 그대로 사용
+            if (best == null || r.totalDist < best.totalDist) { best = r; bestRf = rf }
+        }
+        return Pair(best ?: lastErr!!, bestRf)
+    }
+
+    // ---------- 캘리브레이션 ----------
+
+    /** 가장 긴 true 구간. 기물에 가려진 짧은 틈(길이의 1/12 이하)은 메운다 */
+    private fun longestRun(flags: BooleanArray): IntArray? {
+        val gapMax = flags.size / 12
+        val f = flags.copyOf()
+        var i = 0
+        while (i < f.size) {
+            if (!f[i]) {
+                var j = i
+                while (j < f.size && !f[j]) j++
+                if (i > 0 && j < f.size && j - i <= gapMax) for (k in i until j) f[k] = true
+                i = j
+            } else i++
+        }
+        var bs = -1; var bl = 0; var s = -1
+        for (k in 0..f.size) {
+            val on = k < f.size && f[k]
+            if (on && s < 0) s = k
+            if (!on && s >= 0) { if (k - s > bl) { bl = k - s; bs = s }; s = -1 }
+        }
+        return if (bs < 0) null else intArrayOf(bs, bs + bl - 1)
+    }
+
+    private fun findComponents(f: Frame, rx0: Int, ry0: Int, rx1: Int, ry1: Int): List<Comp> {
+        val st = max(1, (rx1 - rx0) / 180)
+        val mw = (rx1 - rx0) / st
+        val mh = (ry1 - ry0) / st
+        val mask = BooleanArray(mw * mh)
+        for (y in 0 until mh) for (x in 0 until mw) mask[y * mw + x] = Px.isGray(f.pixel(rx0 + x * st, ry0 + y * st))
+        val seen = BooleanArray(mw * mh)
+        val out = ArrayList<Comp>()
+        val stack = IntArray(mw * mh)
+        for (s in 0 until mw * mh) {
+            if (!mask[s] || seen[s]) continue
+            var sp = 0
+            stack[sp++] = s; seen[s] = true
+            var minx = mw; var maxx = 0; var miny = mh; var maxy = 0
+            while (sp > 0) {
+                val cur = stack[--sp]
+                val x = cur % mw; val y = cur / mw
+                if (x < minx) minx = x; if (x > maxx) maxx = x
+                if (y < miny) miny = y; if (y > maxy) maxy = y
+                if (x > 0 && mask[cur - 1] && !seen[cur - 1]) { seen[cur - 1] = true; stack[sp++] = cur - 1 }
+                if (x < mw - 1 && mask[cur + 1] && !seen[cur + 1]) { seen[cur + 1] = true; stack[sp++] = cur + 1 }
+                if (y > 0 && mask[cur - mw] && !seen[cur - mw]) { seen[cur - mw] = true; stack[sp++] = cur - mw }
+                if (y < mh - 1 && mask[cur + mw] && !seen[cur + mw]) { seen[cur + mw] = true; stack[sp++] = cur + mw }
+            }
+            out.add(Comp(rx0 + (minx + maxx + 1) / 2f * st, ry0 + (miny + maxy + 1) / 2f * st,
+                (maxx - minx + 1) * st, (maxy - miny + 1) * st))
+        }
+        return out
+    }
+
+    private fun boardRect(f: Frame): IntArray? {
+        val sx = max(1, f.width / 200); val sy = max(1, f.height / 400)
+        val rows = BooleanArray(f.height / sy)
+        for (j in rows.indices) {
+            var t = 0; var n = 0
+            var x = 0
+            while (x < f.width) { n++; if (Px.isTan(f.pixel(x, j * sy))) t++; x += sx }
+            rows[j] = t > 0.10 * n
+        }
+        val rr = longestRun(rows) ?: return null
+        val ry0 = rr[0] * sy; val ry1 = rr[1] * sy
+        val cols = BooleanArray(f.width / sx)
+        for (i in cols.indices) {
+            var t = 0; var n = 0
+            var y = ry0
+            while (y <= ry1) { n++; if (Px.isTan(f.pixel(i * sx, y))) t++; y += sy }
+            cols[i] = t > 0.10 * n
+        }
+        val cr = longestRun(cols) ?: return null
+        return intArrayOf(cr[0] * sx, ry0, cr[1] * sx, ry1)
+    }
+
+    private fun max3(p: IntArray, i: Int): Int {
+        var m = 0
+        for (k in i - 1..i + 1) if (k >= 0 && k < p.size && p[k] > m) m = p[k]
+        return m
+    }
+
+    /** 어두운 선 프로파일에 n개의 등간격 선을 맞춘다. 반환 [시작, 간격] */
+    private fun fitLines(profile: IntArray, lo: Int, hi: Int, n: Int): FloatArray? {
+        val len = (hi - lo).toFloat()
+        if (len < 50) return null
+        val dMax = len / (n - 1)
+        val dMin = len / (n - 1 + 2.4f)
+        var best = -1; var bs = 0f; var bd = 0f
+        var d = dMin
+        while (d <= dMax) {
+            var x0 = lo.toFloat()
+            val xEnd = hi - (n - 1) * d
+            while (x0 <= xEnd) {
+                var sc = 0
+                for (k in 0 until n) sc += max3(profile, (x0 + k * d).roundToInt())
+                if (sc > best) { best = sc; bs = x0; bd = d }
+                x0 += 0.25f
+            }
+            d += 0.25f
+        }
+        return if (best <= 0) null else floatArrayOf(bs, bd)
+    }
+
+    /** 화면에서 보드 격자를 자동 검출 (게임 진행 중이어도 가능: 판의 선을 이용) */
+    fun detectGrid(f: Frame): Pair<Grid?, String> {
+        val rect = boardRect(f) ?: return Pair(null, "장기 보드를 찾지 못했습니다")
+        val (rx0, ry0, rx1, ry1) = rect
+        if (rx1 - rx0 < f.width / 2 || ry1 - ry0 < (rx1 - rx0) / 2) return Pair(null, "장기 보드를 찾지 못했습니다")
+        val colP = IntArray(f.width); val rowP = IntArray(f.height)
+        val sy = max(1, (ry1 - ry0) / 300); val sx = max(1, (rx1 - rx0) / 300)
+        for (x in rx0..rx1) { var c = 0; var y = ry0; while (y <= ry1) { if (Px.isDark(f.pixel(x, y))) c++; y += sy }; colP[x] = c }
+        for (y in ry0..ry1) { var c = 0; var x = rx0; while (x <= rx1) { if (Px.isDark(f.pixel(x, y))) c++; x += sx }; rowP[y] = c }
+        val fx = fitLines(colP, rx0, rx1, 9) ?: return Pair(null, "세로선을 찾지 못했습니다")
+        val fy = fitLines(rowP, ry0, ry1, 10) ?: return Pair(null, "가로선을 찾지 못했습니다")
+        val grid = Grid(fx[0], fy[0], fx[1], fy[1])
+        // 검증: 기물 후보가 격자 교점에 맞는지
+        val bw = rx1 - rx0
+        val comps = findComponents(f, rx0, ry0, rx1, ry1).filter {
+            it.w >= bw / 22 && it.w <= bw / 7 && it.h >= bw / 22 && it.h <= bw / 7 &&
+                abs(it.w - it.h) <= 0.3f * max(it.w, it.h)
+        }
+        if (comps.size < 2) return Pair(null, "기물을 찾지 못했습니다")
+        var ok = 0
+        for (c in comps) {
+            val col = ((c.cx - grid.x0) / grid.dx).roundToInt(); val row = ((c.cy - grid.y0) / grid.dy).roundToInt()
+            if (col in 0..8 && row in 0..9 && abs(c.cx - grid.cx(col)) <= 0.3f * grid.dx && abs(c.cy - grid.cy(row)) <= 0.3f * grid.dy) ok++
+        }
+        if (ok < comps.size * 0.85f) return Pair(null, "격자 검증 실패 ($ok/${comps.size})")
+        return Pair(grid, "")
+    }
+
+    /** (개발용) 초기 배치 화면에서 기물 템플릿을 학습 — 내장 템플릿 생성에 사용 */
+    fun learnTemplates(f: Frame, grid: Grid, topSetup: String, bottomSetup: String): Array<FloatArray?> {
+        val kingFeat = feature(f, grid, 8, 4)
+        val bottom = kingFeat.second
+        val expected = Layouts.initial(topSetup, bottomSetup, bottom)
+        val sum = Array(16) { FloatArray(FEAT_N * FEAT_N) }
+        val cnt = IntArray(16)
+        for (i in 0 until 90) {
+            val p = expected[i]
+            if (p == 0) continue
+            val (feat, side) = feature(f, grid, i / 9, i % 9)
+            require(side == sideOf(p)) { "color mismatch at ${i / 9},${i % 9}" }
+            val k = templateKey(side, abs(p))
+            for (q in feat.indices) sum[k][q] += feat[q]
+            cnt[k]++
+        }
+        val tm = arrayOfNulls<FloatArray>(16)
+        for (k in 0 until 16) if (cnt[k] > 0) tm[k] = FloatArray(sum[k].size) { sum[k][it] / cnt[k] }
+        return tm
+    }
+}
+
+/** 보드 변화로 직전에 둔 쪽을 보고 현재 차례를 추정. 알 수 없으면 0 */
+object Turn {
+    fun infer(prev: IntArray?, now: IntArray): Int {
+        if (prev == null) return 0
+        var mover = 0
+        for (i in 0 until 90) {
+            if (now[i] != 0 && now[i] != prev[i]) {
+                val s = sideOf(now[i])
+                if (mover != 0 && mover != s) return 0
+                mover = s
+            }
+        }
+        return -mover
+    }
+}
+
+

@@ -25,6 +25,11 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1)
+        }
         val pad = (16 * resources.displayMetrics.density).toInt()
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(pad, pad * 2, pad, pad) }
         fun button(t: String, a: () -> Unit) = Button(this).apply { text = t; setOnClickListener { a() } }
@@ -53,16 +58,15 @@ class MainActivity : ComponentActivity() {
                 startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
                 return@button
             }
-            if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1)
             val mpm = getSystemService(MediaProjectionManager::class.java)
             projection.launch(mpm.createScreenCaptureIntent())
         })
         root.addView(button("일시정지 / 재개") {
             val a = if (CaptureService.isPaused) CaptureService.ACTION_RESUME else CaptureService.ACTION_PAUSE
-            startService(Intent(this, CaptureService::class.java).setAction(a))
+            runCatching { startService(Intent(this, CaptureService::class.java).setAction(a)) }
         })
         root.addView(button("3. 종료") {
-            startService(Intent(this, CaptureService::class.java).setAction(CaptureService.ACTION_STOP))
+            runCatching { startService(Intent(this, CaptureService::class.java).setAction(CaptureService.ACTION_STOP)) }
         })
         root.addView(TextView(this).apply {
             text = "\n※ 연습·AI 대전·복기 연구용으로 사용하세요."

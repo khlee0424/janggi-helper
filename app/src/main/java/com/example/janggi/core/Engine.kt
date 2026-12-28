@@ -222,27 +222,76 @@ class Engine {
         bannedUciMoves: Set<String> = emptySet(),
         maxDepth: Int = 0
     ): List<CandidateMove> {
+        // 상대 궁이 이미 장군 상태라면 상대 차례(우리가 방금 장군을 부른 직후)이므로
+        // 불법 FEN(상대 궁을 잡을 수 있는 국면)을 엔진에 보내지 않는다.
+        if (MoveGen.isInCheck(position, -side)) {
+            return emptyList()
+        }
+
+        val legalMoves = MoveGen.legalMoves(position, side)
+        if (legalMoves.isEmpty()) {
+            return emptyList()
+        }
+
+        // 모든 합법수가 금지되는 경우(예: 외길 장군 회피)에는 금지 목록을 해제해 합법 회피수를 반드시 추천한다.
+        val hasUnbannedLegal = legalMoves.any {
+            JanggiFen.screenMoveToUci(moveFrom(it), moveTo(it), position.bottom) !in bannedUciMoves
+        }
+        val effectiveBanned = if (hasUnbannedLegal) bannedUciMoves else emptySet()
+
         val proEntries = ProBook.lookup(position, side)
-            .filter { it.uci !in bannedUciMoves }
+            .filter { it.uci !in effectiveBanned }
         val proByUci = proEntries.associateBy { it.uci }
 
+        val directFen = JanggiFen.toFen(position.sq, position.bottom, side)
         if (FairyStockfish.isReady()) {
-            val fen = anchorFen ?: JanggiFen.toFen(position.sq, position.bottom, side)
             val multiPv = max(topK + 3, if (proEntries.isNotEmpty()) 6 else 4)
+            val useHistory = anchorFen != null && uciHistory.isNotEmpty()
+            val firstFen = if (useHistory) anchorFen!! else directFen
+            val firstHist = if (useHistory) uciHistory else emptyList()
+
             val nativeLines = FairyStockfish.search(
-                fen = fen,
-                historyMoves = if (anchorFen != null) uciHistory else emptyList(),
-                banMoves = bannedUciMoves,
+                fen = firstFen,
+                historyMoves = firstHist,
+                banMoves = effectiveBanned,
                 multiPv = multiPv,
                 moveTimeMs = timeMs.toInt(),
                 maxDepth = maxDepth
             )
             if (nativeLines.isNotEmpty()) {
-                return rankWithProBook(position, side, nativeLines, proByUci, bannedUciMoves, topK)
+                val ranked = rankWithProBook(position, side, nativeLines, proByUci, effectiveBanned, topK)
+                if (ranked.isNotEmpty()) return ranked
+            }
+
+            // 히스토리 기반 탐색이 비었거나 현재 국면 합법수와 어긋난 경우, 깨끗한 직접 FEN으로 한 번 더 탐색
+            if (useHistory) {
+                val retryLines = FairyStockfish.search(
+                    fen = directFen,
+                    historyMoves = emptyList(),
+                    banMoves = effectiveBanned,
+                    multiPv = multiPv,
+                    moveTimeMs = max(600L, timeMs / 2).toInt(),
+                    maxDepth = maxDepth
+                )
+                if (retryLines.isNotEmpty()) {
+                    val ranked = rankWithProBook(position, side, retryLines, proByUci, effectiveBanned, topK)
+                    if (ranked.isNotEmpty()) return ranked
+                }
             }
         }
 
-        return fallbackSearchTopMoves(position, side, timeMs, topK, proByUci, bannedUciMoves, maxDepth)
+        val fallback = fallbackSearchTopMoves(position, side, timeMs, topK, proByUci, effectiveBanned, maxDepth)
+        if (fallback.isNotEmpty()) return fallback
+
+        // 최후 안전장치: 합법수가 존재하면 절대 빈 목록을 반환하지 않는다.
+        return legalMoves.take(topK).mapIndexed { idx, m ->
+            val f = moveFrom(m); val t = moveTo(m)
+            CandidateMove(
+                rank = idx + 1, move = m, from = f, to = t, isPass = false,
+                scoreCp = 0, mateIn = null, depth = 1,
+                uci = JanggiFen.screenMoveToUci(f, t, position.bottom)
+            )
+        }
     }
 
     /** 하위 호환용 단일 최선수 반환 */
@@ -260,6 +309,7 @@ class Engine {
         bannedUci: Set<String>,
         topK: Int
     ): List<CandidateMove> {
+        val inCheck = MoveGen.isInCheck(pos, side)
         val legalSet = MoveGen.legalMoves(pos, side).toHashSet()
         data class RawCand(
             val from: Int,
@@ -282,6 +332,7 @@ class Engine {
             val pair = JanggiFen.uciToScreenMove(nl.firstMoveUci, pos.bottom) ?: continue
             val (from, to) = pair
             val isPass = (from == to)
+            if (isPass && inCheck) continue
             val mv = makeMove(from, to)
             if (!isPass && mv !in legalSet) continue
             if (!seenMoves.add(mv)) continue

@@ -211,4 +211,108 @@ class CoreTest {
         }
         println("Non-repeating Top2 recommendations: $recs")
     }
+
+    @Test fun checkEvasionsAllPieceTypesAndSingleForcedMove() {
+        // 1) 상대 차·포·마·졸 장군 시 모두 합법적인 방어수를 반환해야 함 (한수 쉼 불가)
+        val engine = Engine()
+        // 포 장군: 초 포(3,4)가 졸(5,4)을 넘어 한 궁(8,4) 장군
+        val cannonChk = Position(IntArray(90), HAN).apply {
+            sq[8 * 9 + 4] = -PK; sq[1 * 9 + 4] = PK
+            sq[3 * 9 + 4] = PC; sq[5 * 9 + 4] = PP
+        }
+        val cRes = engine.searchTopMoves(cannonChk, HAN, timeMs = 400, topK = 2)
+        assertTrue("Cannon check must return evasions", cRes.isNotEmpty())
+        for (c in cRes) {
+            assertFalse("Cannot pass while in check", c.isPass)
+            val after = cannonChk.copy().apply { sq[c.to] = sq[c.from]; sq[c.from] = 0 }
+            assertFalse("Move $c must resolve cannon check", MoveGen.isInCheck(after, HAN))
+        }
+
+        // 2) 외길 장군 회피(합법수 단 1개)인데 그 수까지 반복금지 목록에 들어간 경우에도 반드시 그 회피수를 추천
+        val singleEscape = Position(IntArray(90), HAN).apply {
+            sq[8 * 9 + 4] = -PK; sq[1 * 9 + 4] = PK
+            sq[7 * 9 + 4] = PR // 정면 차 장군
+            sq[8 * 9 + 3] = PR // 왼쪽 차
+            sq[8 * 9 + 5] = PR // 오른쪽 차 -> 유일한 회피수는 차 잡기 (8,4)->(7,4)
+        }
+        val legal = MoveGen.legalMoves(singleEscape, HAN)
+        assertEquals("Expected exactly 1 legal check evasion", 1, legal.size)
+        val onlyUci = JanggiFen.screenMoveToUci(moveFrom(legal[0]), moveTo(legal[0]), HAN)
+        val forcedRes = engine.searchTopMoves(
+            singleEscape, HAN, timeMs = 400, topK = 2,
+            bannedUciMoves = setOf(onlyUci)
+        )
+        assertEquals("Must still return the only legal check evasion even if in ban set", 1, forcedRes.size)
+        assertEquals(onlyUci, forcedRes[0].uci)
+    }
+
+    @Test fun brokenHistoryAndPassBeforeCheckRecoversCleanly() {
+        val tracker = RepetitionTracker()
+        val engine = Engine()
+        val b = IntArray(90)
+        b[8 * 9 + 4] = -PK; b[1 * 9 + 4] = PK
+        b[9 * 9 + 0] = -PR; b[0 * 9 + 4] = PR
+        b[7 * 9 + 1] = -PC
+
+        // 초기 캡처 후, 초가 두 번 연속 이동(한이 한수 쉼 / 프레임 누락)해 장군을 부른 상황 시뮬레이션
+        tracker.observe(b, HAN, HAN)
+        b[0 * 9 + 4] = 0; b[2 * 9 + 4] = PR
+        tracker.observe(b, HAN, HAN)
+        // 한의 응수 없이 초가 다시 이동해 (5,4)에서 한 궁(8,4) 장군!
+        b[2 * 9 + 4] = 0; b[5 * 9 + 4] = PR
+        val snap = tracker.observe(b, HAN, HAN)
+        assertEquals("When our king is in check, inferredTurn must be our side", HAN, snap.inferredTurn)
+
+        // 심지어 잘못된 historyMoves가 직접 들어와도 직접 FEN 재시도로 반드시 장군 방어수를 찾아야 함
+        val res = engine.searchTopMoves(
+            Position(b.copyOf(), HAN), HAN, timeMs = 500, topK = 2,
+            anchorFen = snap.anchorFen,
+            uciHistory = listOf("a1a2", "invalidmove"),
+            bannedUciMoves = snap.bannedUciMoves
+        )
+        assertTrue("Engine must recover from invalid history and solve check", res.isNotEmpty())
+        for (c in res) {
+            val after = Position(b.copyOf(), HAN).apply { sq[c.to] = sq[c.from]; sq[c.from] = 0 }
+            assertFalse("Move $c must resolve check", MoveGen.isInCheck(after, HAN))
+        }
+    }
+
+    @Test fun opponentInCheckAndCheckmateAndRepeatedInitDoNotBreakEngine() {
+        val engine = Engine()
+        // 1) 우리가 상대 궁에 장군을 부른 직후(상대 궁이 장군 상태): 불법 FEN을 네이티브에 보내지 않고 빈 목록 반환
+        val oppInCheck = Position(IntArray(90), HAN).apply {
+            sq[8 * 9 + 4] = -PK; sq[1 * 9 + 4] = PK
+            sq[5 * 9 + 4] = -PR // 한 차가 초 궁(1,4)에 장군 중
+        }
+        assertTrue(MoveGen.isInCheck(oppInCheck, CHO))
+        val skipped = engine.searchTopMoves(oppInCheck, HAN, timeMs = 300, topK = 2)
+        assertTrue("Must not search illegal FEN where opponent king is in check", skipped.isEmpty())
+
+        // 2) 외통(체크메이트, 합법수 0개) 후에도 크래시/정지 없이 다음 탐색이 정상 동작해야 함
+        val mate = Position(IntArray(90), HAN).apply {
+            sq[8 * 9 + 4] = -PK; sq[1 * 9 + 4] = PK
+            sq[7 * 9 + 4] = PR; sq[8 * 9 + 3] = PR; sq[8 * 9 + 5] = PR; sq[9 * 9 + 4] = PR
+        }
+        assertTrue(engine.searchTopMoves(mate, HAN, timeMs = 300, topK = 2).isEmpty())
+
+        // 3) 서비스 종료 후 같은 프로세스에서 재시작(FairyStockfish.init 반복 호출 + stop/newGame) 시 정상 복구
+        val hostSo = "$SCRATCH/host_lib/libfairystockfish.so"
+        val nnue = "/home/antigravity/JanggiHelper/app/src/main/assets/janggi-9991472750de.nnue"
+        repeat(3) {
+            FairyStockfish.stop()
+            assertTrue(FairyStockfish.init(nnue, threads = 2, hashMb = 32, explicitLibPath = hostSo))
+            FairyStockfish.newGame()
+        }
+
+        // 4) 위 모든 시나리오 이후에도 일반 장군 방어 수읽기가 즉시 정상 작동해야 함
+        val chk = Position(IntArray(90), HAN).apply {
+            sq[8 * 9 + 4] = -PK; sq[1 * 9 + 4] = PK; sq[4 * 9 + 4] = PR
+        }
+        val afterRestart = engine.searchTopMoves(chk, HAN, timeMs = 500, topK = 2)
+        assertTrue("Engine must work normally after opponent-check, checkmate, and repeated init", afterRestart.isNotEmpty())
+        for (c in afterRestart) {
+            val next = chk.copy().apply { sq[c.to] = sq[c.from]; sq[c.from] = 0 }
+            assertFalse(MoveGen.isInCheck(next, HAN))
+        }
+    }
 }

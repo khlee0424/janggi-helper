@@ -176,13 +176,15 @@ object Vision {
             if (!isPresent(f, g, r, c)) continue
             val (feat, side) = feature(f, g, r, c, rf)
             if (side == 0) return Recognition(null, 0, 0f, "기물 색 판별 실패 ($r,$c)")
-            var bestT = 0; var bestD = Float.MAX_VALUE
+            var bestT = 0; var bestD = Float.MAX_VALUE; var secondD = Float.MAX_VALUE
             for (t in 1..7) {
                 val tm = tpl[templateKey(side, t)] ?: continue
                 val d = dist(feat, tm)
-                if (d < bestD) { bestD = d; bestT = t }
+                if (d < bestD) { secondD = bestD; bestD = d; bestT = t }
+                else if (d < secondD) { secondD = d }
             }
-            if (bestT == 0 || bestD > THR) return Recognition(null, 0, 0f, "기물 인식 실패 ($r,$c)")
+            val accepted = bestT != 0 && (bestD <= THR || (bestD <= 10.5f && secondD - bestD >= 2.2f))
+            if (!accepted) return Recognition(null, 0, 0f, "기물 인식 실패 ($r,$c)")
             board[r * 9 + c] = bestT * side
             total += bestD
         }

@@ -305,15 +305,19 @@ class CaptureService : Service() {
     }
 
     private val main = Handler(Looper.getMainLooper())
-    private lateinit var thread: HandlerThread
-    private lateinit var work: Handler
+    private val frameLock = Any()
+    private var workThread: HandlerThread? = null
+    private var work: Handler? = null
     private val engineExec = Executors.newSingleThreadExecutor()
     private val engine = Engine()
     private val repetitionTracker = RepetitionTracker()
 
     private var projection: MediaProjection? = null
+    private var activeCallback: MediaProjection.Callback? = null
     private var display: VirtualDisplay? = null
     private var reader: ImageReader? = null
+    private var capW = 0
+    private var capH = 0
     private var overlay: OverlayView? = null
     private var wm: WindowManager? = null
 
@@ -326,31 +330,20 @@ class CaptureService : Service() {
     }
 
     @Volatile
+    private var sessionId = 0
+    @Volatile
     private var searchGen = 0
     private var tickAt = Long.MAX_VALUE
     private val tick = Runnable { tickAt = Long.MAX_VALUE; process() }
-    private var lastRefreshMs = 0L
 
     /** work 스레드 전용: 다음 처리 예약(이미 더 이른 예약이 있으면 유지, 중복 루프 방지) */
     private fun schedule(delayMs: Long) {
+        val h = work ?: return
         val at = SystemClock.uptimeMillis() + delayMs
         if (tickAt <= at) return
-        work.removeCallbacks(tick)
+        h.removeCallbacks(tick)
         tickAt = at
-        work.postDelayed(tick, delayMs)
-    }
-
-    /**
-     * 화면이 멈춰 있으면 MediaProjection 은 새 프레임을 주지 않는다.
-     * 표면을 한 번 껐다 켜서 현재 화면을 새 프레임으로 강제로 받는다 (work 스레드).
-     */
-    private fun refreshDisplay() {
-        val now = SystemClock.uptimeMillis()
-        if (now - lastRefreshMs < 1000) return
-        lastRefreshMs = now
-        val d = display ?: return
-        val r = reader ?: return
-        try { d.surface = null; d.surface = r.surface } catch (_: Throwable) {}
+        h.postDelayed(tick, delayMs)
     }
 
     @Volatile
@@ -366,7 +359,7 @@ class CaptureService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val act = intent?.action
         if (act == ACTION_START) { start(intent); return START_NOT_STICKY }
-        if (projection == null || !::work.isInitialized) { stopSelf(); return START_NOT_STICKY }
+        if (projection == null || work == null) { stopSelf(); return START_NOT_STICKY }
         when (act) {
             ACTION_PAUSE -> pause()
             ACTION_RESUME -> resume()
@@ -375,14 +368,64 @@ class CaptureService : Service() {
                 searchGen++
                 FairyStockfish.stop()
                 repetitionTracker.reset()
-                FairyStockfish.newGame()
+                engineExec.execute { runCatching { FairyStockfish.newGame() } }
                 clearOverlay()
                 updateNotification()
-                work.post { analyzer.resetAll(); refreshDisplay(); schedule(200) }
+                work?.post {
+                    tickAt = Long.MAX_VALUE
+                    analyzer.resetAll()
+                    schedule(150)
+                }
             }
             ACTION_STOP -> { restartable = true; stopSelf() }
         }
         return START_NOT_STICKY
+    }
+
+    /** 이전 캡처 세션 리소스를 모두 정리(재시작 시 구 MediaProjection 의 onStop 이 새 세션을 죽이지 않도록 차단) */
+    private fun cleanupCapture() {
+        sessionId++
+        searchGen++
+        FairyStockfish.stop()
+
+        val oldCb = activeCallback
+        val oldProj = projection
+        activeCallback = null
+        projection = null
+        if (oldProj != null && oldCb != null) {
+            runCatching { oldProj.unregisterCallback(oldCb) }
+        }
+
+        val oldWork = work
+        val oldThread = workThread
+        work = null
+        workThread = null
+        oldWork?.removeCallbacksAndMessages(null)
+        oldThread?.quitSafely()
+
+        val oldDisplay = display
+        display = null
+        runCatching { oldDisplay?.release() }
+
+        synchronized(frameLock) {
+            runCatching { keeper.close() }
+            runCatching { reader?.setOnImageAvailableListener(null, null) }
+            runCatching { reader?.close() }
+            reader = null
+        }
+
+        runCatching { oldProj?.stop() }
+
+        val oldOverlay = overlay
+        overlay = null
+        if (oldOverlay != null) {
+            main.post { runCatching { wm?.removeView(oldOverlay) } }
+        }
+
+        tickAt = Long.MAX_VALUE
+        lastBoardMs = 0L
+        analyzer.resetState()
+        repetitionTracker.reset()
     }
 
     private fun pause() {
@@ -390,8 +433,8 @@ class CaptureService : Service() {
         paused = true
         searchGen++
         FairyStockfish.stop()
-        work.removeCallbacksAndMessages(null)
-        work.post { tickAt = Long.MAX_VALUE; analyzer.resetState() }
+        work?.removeCallbacks(tick)
+        work?.post { tickAt = Long.MAX_VALUE; analyzer.resetState() }
         clearOverlay()
         updateNotification()
     }
@@ -400,8 +443,12 @@ class CaptureService : Service() {
         if (!paused) return
         paused = false
         updateNotification()
-        // 일시정지 중 화면이 바뀌었을 수 있으므로 확정 국면을 버리고 새 프레임으로 처음부터 다시 분석
-        work.post { analyzer.resetState(); refreshDisplay(); schedule(250) }
+        // 일시정지 중에도 keeper.drain() 이 최신 화면을 유지하므로 바로 다시 분석 시작
+        work?.post {
+            tickAt = Long.MAX_VALUE
+            analyzer.resetState()
+            schedule(150)
+        }
     }
 
     private fun updateNotification() {
@@ -453,7 +500,7 @@ class CaptureService : Service() {
         getSystemService(NotificationManager::class.java).notify(NOTI_IDLE, n)
     }
 
-    private fun initSuperEngineAsync() {
+    private fun initSuperEngineAsync(mySession: Int) {
         engineExec.execute {
             try {
                 ProBook.ensureLoaded { assets.open(BOOK_ASSET) }
@@ -469,44 +516,109 @@ class CaptureService : Service() {
                 // 실패 시 내장 합법수 Multi-PV 엔진 + 프로 포진 북으로 자동 폴백
             } finally {
                 engineInitialized = true
-                if (::work.isInitialized) work.post { refreshDisplay(); schedule(100) }
+                if (mySession == sessionId) {
+                    work?.post { schedule(120) }
+                }
             }
         }
     }
 
+    private fun createReader(w: Int, h: Int, handler: Handler): ImageReader {
+        val r = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 4)
+        r.setOnImageAvailableListener({
+            if (paused) {
+                synchronized(frameLock) { keeper.drain() }
+            } else {
+                schedule(320)
+            }
+        }, handler)
+        return r
+    }
+
+    private fun resizeCapture(newW: Int, newH: Int, mySession: Int) {
+        if (mySession != sessionId || newW <= 0 || newH <= 0 || (newW == capW && newH == capH)) return
+        val h = work ?: return
+        val d = display ?: return
+        h.post {
+            if (mySession != sessionId) return@post
+            synchronized(frameLock) {
+                keeper.close()
+                runCatching { reader?.setOnImageAvailableListener(null, null) }
+                runCatching { reader?.close() }
+                val nr = createReader(newW, newH, h)
+                reader = nr
+                capW = newW; capH = newH
+                runCatching {
+                    d.resize(newW, newH, resources.displayMetrics.densityDpi)
+                    d.surface = nr.surface
+                }
+                analyzer.resetAll()
+            }
+            schedule(300)
+        }
+    }
+
     private fun start(intent: Intent) {
+        // 기존 세션이 살아 있을 때(예: 최근 앱에서 닫고 다시 '시작'을 누른 경우) 먼저 깨끗이 정리
+        cleanupCapture()
+        val mySession = sessionId
+
         paused = false; restartable = false
         getSystemService(NotificationManager::class.java).cancel(NOTI_IDLE)
         startForeground(NOTI_RUN, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
-        thread = HandlerThread("janggi-work").also { it.start() }
-        work = Handler(thread.looper)
+
+        val ht = HandlerThread("janggi-work").also { it.start() }
+        val h = Handler(ht.looper)
+        workThread = ht
+        work = h
 
         val code = intent.getIntExtra("code", 0)
         @Suppress("DEPRECATION")
         val data = intent.getParcelableExtra<Intent>("data") ?: return stopSelf()
         val mpm = getSystemService(MediaProjectionManager::class.java)
-        val mp = mpm.getMediaProjection(code, data)
+        val mp = try {
+            mpm.getMediaProjection(code, data)
+        } catch (_: Throwable) {
+            null
+        } ?: return stopSelf()
         projection = mp
-        mp.registerCallback(object : MediaProjection.Callback() {
-            override fun onStop() { main.post { restartable = true; stopSelf() } }
-        }, main)
+
+        val cb = object : MediaProjection.Callback() {
+            override fun onStop() {
+                main.post {
+                    if (mySession == sessionId) {
+                        restartable = true
+                        stopSelf()
+                    }
+                }
+            }
+
+            override fun onCapturedContentResize(width: Int, height: Int) {
+                resizeCapture(width, height, mySession)
+            }
+        }
+        activeCallback = cb
+        mp.registerCallback(cb, main)
 
         val b = getSystemService(WindowManager::class.java).currentWindowMetrics.bounds
-        val w = b.width(); val h = b.height()
-        val r = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3)
-        reader = r
-        display = mp.createVirtualDisplay(
-            "janggi", w, h, resources.displayMetrics.densityDpi,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, r.surface, null, null
-        )
-        r.setOnImageAvailableListener({
-            if (paused) keeper.drain() else schedule(380)
-        }, work)
+        val w = b.width(); val hPx = b.height()
+        capW = w; capH = hPx
+        val r = createReader(w, hPx, h)
+        synchronized(frameLock) { reader = r }
+        display = try {
+            mp.createVirtualDisplay(
+                "janggi", w, hPx, resources.displayMetrics.densityDpi,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, r.surface, null, null
+            )
+        } catch (_: Throwable) {
+            return stopSelf()
+        }
 
         val prefs = getSharedPreferences("cfg", Context.MODE_PRIVATE)
-        analyzer.info = prefs.getString("grid", null)?.let { GridInfo.parse(it) }?.takeIf { it.w == w && it.h == h }
+        analyzer.info = prefs.getString("grid", null)?.let { GridInfo.parse(it) }?.takeIf { it.w == w && it.h == hPx }
         wm = getSystemService(WindowManager::class.java)
         main.post {
+            if (mySession != sessionId) return@post
             val v = OverlayView(this)
             v.grid = analyzer.info?.grid
             val lp = WindowManager.LayoutParams(
@@ -524,7 +636,7 @@ class CaptureService : Service() {
             overlay = v
         }
 
-        initSuperEngineAsync()
+        initSuperEngineAsync(mySession)
     }
 
     private fun setStatus(s: String) = main.post {
@@ -546,29 +658,48 @@ class CaptureService : Service() {
         if (lastBoardMs != 0L && now - lastBoardMs > 90_000L) {
             // 오래 장기판을 떠났다면 새 대국으로 간주
             repetitionTracker.reset()
-            FairyStockfish.newGame()
+            engineExec.execute { runCatching { FairyStockfish.newGame() } }
             lastBoardMs = 0L
         }
     }
 
     private fun process() {
         if (paused || !engineInitialized) return
-        val frame = keeper.latest()
-        if (frame == null) { refreshDisplay(); schedule(500); return }
-        val result = analyzer.analyze(frame)
+        val result: FrameAnalyzer.Result? = synchronized(frameLock) {
+            val frame = keeper.latest() ?: return@synchronized null
+            try {
+                analyzer.analyze(frame)
+            } catch (_: Throwable) {
+                FrameAnalyzer.Result.Transient
+            }
+        }
         if (paused) return
+        if (result == null) {
+            // 아직 첫 화면 프레임이 오지 않았으면 잠시 뒤 재확인 (VirtualDisplay.surface 를 건드리지 않음)
+            schedule(500)
+            return
+        }
         when (result) {
-            is FrameAnalyzer.Result.NotBoard -> { notBoard(); refreshDisplay(); schedule(1500) }
-            is FrameAnalyzer.Result.Transient -> { lastBoardMs = System.currentTimeMillis(); schedule(600) }
-            is FrameAnalyzer.Result.Pending -> { lastBoardMs = System.currentTimeMillis(); schedule(420) }
+            is FrameAnalyzer.Result.NotBoard -> { notBoard(); schedule(1200) }
+            is FrameAnalyzer.Result.Transient -> { lastBoardMs = System.currentTimeMillis(); schedule(550) }
+            is FrameAnalyzer.Result.Pending -> { lastBoardMs = System.currentTimeMillis(); schedule(380) }
             is FrameAnalyzer.Result.Unchanged -> { lastBoardMs = System.currentTimeMillis() }
             is FrameAnalyzer.Result.Stable -> {
                 lastBoardMs = System.currentTimeMillis()
                 val board = result.board
                 val mine = result.bottom
                 val snap = repetitionTracker.observe(board, mine, mine)
-                val noteParts = ArrayList<String>(2)
-                if (snap.inferredTurn == -mine) noteParts.add("상대 차례·미리보기")
+                val pos = Position(board, mine)
+                // 우리가 방금 장군을 불러 상대 궁이 장군 상태라면 상대 차례이므로 불법 국면 수읽기를 생략
+                if (MoveGen.isInCheck(pos, -mine)) {
+                    searchGen++
+                    FairyStockfish.stop()
+                    setStatus("장군! 상대 응수 대기 중")
+                    return
+                }
+                val noteParts = ArrayList<String>(3)
+                if (MoveGen.isInCheck(pos, mine)) noteParts.add("장군 방어")
+                else if (snap.inferredTurn == -mine) noteParts.add("상대 차례·미리보기")
                 if (snap.bannedUciMoves.isNotEmpty()) noteParts.add("반복수 자동제외 ${snap.bannedUciMoves.size}수")
                 recommend(board, mine, snap, noteParts.joinToString(" · "))
             }
@@ -583,52 +714,60 @@ class CaptureService : Service() {
     ) {
         val gen = ++searchGen
         FairyStockfish.stop()
-        setStatus("초고수 수읽기 중...")
+        setStatus(if (MoveGen.isInCheck(Position(board, side), side)) "장군 방어 수읽기 중..." else "초고수 수읽기 중...")
         engineExec.execute {
-            val topMoves = engine.searchTopMoves(
-                position = Position(board.copyOf(), side),
-                side = side,
-                timeMs = 2000L,
-                topK = 2,
-                anchorFen = snap.anchorFen,
-                uciHistory = snap.uciHistory,
-                bannedUciMoves = snap.bannedUciMoves
-            )
-            if (gen != searchGen) return@execute
-            if (topMoves.isEmpty()) {
-                setStatus("둘 수 있는 합법수가 없습니다")
-                return@execute
-            }
-
-            val visuals = topMoves.map { cand ->
-                val rankName = if (cand.rank == 1) "1순위" else "2순위"
-                val moveDesc = if (cand.isPass) {
-                    "한수 쉼"
-                } else {
-                    val pName = PIECE_NAMES[abs(board[cand.from])]
-                    val cap = if (board[cand.to] != 0) "(잡기:${PIECE_NAMES[abs(board[cand.to])]})" else ""
-                    "$pName ${coord(cand.from)}→${coord(cand.to)}$cap"
-                }
-                val meta = if (cand.proGames > 0) {
-                    "프로기보 ${cand.proGames}국"
-                } else {
-                    "${cand.depth}수읽기"
-                }
-                val label = "$rankName: $moveDesc  ${cand.formattedScore()} [$meta]"
-                MoveVisual(
-                    rank = cand.rank,
-                    from = cand.from,
-                    to = cand.to,
-                    isPass = cand.isPass,
-                    label = label
+            try {
+                if (gen != searchGen || paused) return@execute
+                val topMoves = engine.searchTopMoves(
+                    position = Position(board.copyOf(), side),
+                    side = side,
+                    timeMs = 2000L,
+                    topK = 2,
+                    anchorFen = snap.anchorFen,
+                    uciHistory = snap.uciHistory,
+                    bannedUciMoves = snap.bannedUciMoves
                 )
-            }
-            main.post {
-                if (paused || gen != searchGen) return@post
-                overlay?.apply {
-                    state = OverlayState(visuals, note)
-                    visibility = View.VISIBLE
-                    invalidate()
+                if (gen != searchGen || paused) return@execute
+                if (topMoves.isEmpty()) {
+                    val inCheck = MoveGen.isInCheck(Position(board, side), side)
+                    setStatus(if (inCheck) "외통 (장군을 피할 수 없습니다)" else "둘 수 있는 합법수가 없습니다")
+                    return@execute
+                }
+
+                val visuals = topMoves.map { cand ->
+                    val rankName = if (cand.rank == 1) "1순위" else "2순위"
+                    val moveDesc = if (cand.isPass) {
+                        "한수 쉼"
+                    } else {
+                        val pName = PIECE_NAMES[abs(board[cand.from])]
+                        val cap = if (board[cand.to] != 0) "(잡기:${PIECE_NAMES[abs(board[cand.to])]})" else ""
+                        "$pName ${coord(cand.from)}→${coord(cand.to)}$cap"
+                    }
+                    val meta = if (cand.proGames > 0) {
+                        "프로기보 ${cand.proGames}국"
+                    } else {
+                        "${cand.depth}수읽기"
+                    }
+                    val label = "$rankName: $moveDesc  ${cand.formattedScore()} [$meta]"
+                    MoveVisual(
+                        rank = cand.rank,
+                        from = cand.from,
+                        to = cand.to,
+                        isPass = cand.isPass,
+                        label = label
+                    )
+                }
+                main.post {
+                    if (paused || gen != searchGen) return@post
+                    overlay?.apply {
+                        state = OverlayState(visuals, note)
+                        visibility = View.VISIBLE
+                        invalidate()
+                    }
+                }
+            } catch (_: Throwable) {
+                if (gen == searchGen && !paused) {
+                    work?.post { analyzer.resetState(); schedule(500) }
                 }
             }
         }
@@ -638,12 +777,7 @@ class CaptureService : Service() {
     private fun coord(idx: Int) = "${10 - idx / 9}줄${idx % 9 + 1}열"
 
     override fun onDestroy() {
-        searchGen++
-        FairyStockfish.stop()
-        main.post { overlay?.let { runCatching { wm?.removeView(it) } }; overlay = null }
-        display?.release(); reader?.close(); keeper.close()
-        projection?.stop()
-        if (::thread.isInitialized) thread.quitSafely()
+        cleanupCapture()
         engineExec.shutdownNow()
         if (restartable) postIdleNotification()
         super.onDestroy()

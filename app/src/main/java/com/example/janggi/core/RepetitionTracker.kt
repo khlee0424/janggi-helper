@@ -69,7 +69,48 @@ class RepetitionTracker {
             }
             else -> {
                 // 비포획 가역 이동(1수 또는 빠른 응수 포함 2수) 기록 누적
+                // 단, 한수 쉼·프레임 누락 등으로 차례/합법성 사슬이 끊어지면 새 기준점으로 안전하게 재설정한다.
                 var cur = prev.copyOf()
+                var chainValid = anchorBoard != null
+                if (chainValid) {
+                    var ply = uciMoves.size
+                    for (step in diff.steps) {
+                        val expectedMover = if (ply % 2 == 0) anchorTurn else -anchorTurn
+                        val piece = cur[step.first]
+                        if (piece == 0 || sideOf(piece) != expectedMover) {
+                            chainValid = false
+                            break
+                        }
+                        val legal = MoveGen.legalMoves(Position(cur, bottom), expectedMover)
+                        if (makeMove(step.first, step.second) !in legal) {
+                            chainValid = false
+                            break
+                        }
+                        cur[step.second] = piece
+                        cur[step.first] = 0
+                        ply++
+                    }
+                }
+                val nextTurn = -diff.lastMover
+                if (!chainValid) {
+                    // 이동 횟수/국면 히스토리는 유지하되 엔진에 넘길 anchorFen 만 현재 시점으로 재설정
+                    cur = prev.copyOf()
+                    for (step in diff.steps) {
+                        val piece = cur[step.first]
+                        val key = "${piece}:${step.first}->${step.second}"
+                        moveCounts[key] = (moveCounts[key] ?: 0) + 1
+                        cur[step.second] = piece
+                        cur[step.first] = 0
+                        boardSnapshots.add(cur.copyOf())
+                    }
+                    anchorBoard = now.copyOf()
+                    anchorTurn = nextTurn
+                    uciMoves.clear()
+                    lastBoard = now.copyOf()
+                    return buildSnapshot(now, bottom, targetSide, nextTurn)
+                }
+
+                cur = prev.copyOf()
                 for (step in diff.steps) {
                     val piece = cur[step.first]
                     val uci = JanggiFen.screenMoveToUci(step.first, step.second, bottom)
@@ -81,7 +122,6 @@ class RepetitionTracker {
                     boardSnapshots.add(cur.copyOf())
                 }
                 lastBoard = now.copyOf()
-                val nextTurn = -diff.lastMover
                 return buildSnapshot(now, bottom, targetSide, nextTurn)
             }
         }
@@ -125,12 +165,20 @@ class RepetitionTracker {
     }
 
     private fun buildSnapshot(now: IntArray, bottom: Int, targetSide: Int, inferredTurn: Int): StateSnapshot {
+        val pos = Position(now, bottom)
+        val oppInCheck = MoveGen.isInCheck(pos, -targetSide)
+        val myInCheck = MoveGen.isInCheck(pos, targetSide)
+        val effectiveInferred = when {
+            oppInCheck -> -targetSide
+            myInCheck -> targetSide
+            else -> inferredTurn
+        }
         val banned = computeBannedMoves(now, bottom, targetSide)
         // anchorTurn에서 시작해 uciMoves 수만큼 진행했을 때 현재 차례가 targetSide와 맞는지 확인
         val expectedTurnAfterHistory = if (uciMoves.size % 2 == 0) anchorTurn else -anchorTurn
         val anchorFen: String
         val hist: List<String>
-        if (anchorBoard != null && expectedTurnAfterHistory == targetSide) {
+        if (anchorBoard != null && expectedTurnAfterHistory == targetSide && !oppInCheck) {
             anchorFen = JanggiFen.toFen(anchorBoard!!, bottom, anchorTurn)
             hist = uciMoves.toList()
         } else {
@@ -138,7 +186,7 @@ class RepetitionTracker {
             anchorFen = JanggiFen.toFen(now, bottom, targetSide)
             hist = emptyList()
         }
-        return StateSnapshot(anchorFen, hist, banned, inferredTurn)
+        return StateSnapshot(anchorFen, hist, banned, effectiveInferred)
     }
 
     private class Transition(

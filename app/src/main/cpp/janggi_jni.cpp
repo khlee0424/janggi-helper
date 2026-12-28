@@ -11,6 +11,7 @@
 #include "endgame.h"
 #include "engine.h"
 #include "misc.h"
+#include "movegen.h"
 #include "piece.h"
 #include "position.h"
 #include "psqt.h"
@@ -30,6 +31,8 @@ std::mutex gInitMutex;
 std::mutex gSearchMutex;
 bool gCoreInitialized = false;
 bool gAtExitRegistered = false;
+bool gEngineReady = false;
+std::string gLoadedNnuePath;
 Engine* gEngine = nullptr;
 
 struct PvLine {
@@ -48,17 +51,28 @@ std::vector<std::string> splitTokens(const std::string& s) {
     return out;
 }
 
+void clearEngineCallbacks() {
+    if (!gEngine) return;
+    gEngine->set_on_update_no_moves([](const Engine::InfoShort&) {});
+    gEngine->set_on_iter([](const Engine::InfoIter&) {});
+    gEngine->set_on_verify_networks([](std::string_view) {});
+    gEngine->set_on_update_full([](const Engine::InfoFull&) {});
+    gEngine->set_on_bestmove([](std::string_view, std::string_view) {});
+}
+
 void shutdownCleanly() {
     std::lock_guard<std::mutex> lock1(gInitMutex);
     if (gEngine) {
         gEngine->stop();
         std::lock_guard<std::mutex> lock2(gSearchMutex);
         gEngine->wait_for_search_finished();
+        clearEngineCallbacks();
         // Destroy worker threads BEFORE deleting gEngine (workers hold references to Engine state)
         Threads.destroy();
         mainEngine = nullptr;
         delete gEngine;
         gEngine = nullptr;
+        gEngineReady = false;
     }
 }
 
@@ -69,10 +83,25 @@ extern "C" {
 JNIEXPORT jboolean JNICALL
 Java_com_example_janggi_core_FairyStockfish_nativeInit(
     JNIEnv* env, jobject /*thiz*/, jstring nnuePathJ, jint threads, jint hashMb) {
-    std::lock_guard<std::mutex> lock(gInitMutex);
+    std::lock_guard<std::mutex> lock1(gInitMutex);
     const char* nnueChars = env->GetStringUTFChars(nnuePathJ, nullptr);
     std::string nnuePath = nnueChars ? nnueChars : "";
     if (nnueChars) env->ReleaseStringUTFChars(nnuePathJ, nnueChars);
+
+    // Stop any running search BEFORE acquiring gSearchMutex so restart never deadlocks or races.
+    if (gEngine) {
+        gEngine->stop();
+    }
+    std::lock_guard<std::mutex> lock2(gSearchMutex);
+
+    if (gEngine && gEngineReady && gLoadedNnuePath == nnuePath) {
+        // Already initialized in this process (e.g. after service stop & restart):
+        // avoid tearing down/rebuilding worker threads and NNUE needlessly.
+        gEngine->wait_for_search_finished();
+        clearEngineCallbacks();
+        gEngine->search_clear();
+        return JNI_TRUE;
+    }
 
     if (!gCoreInitialized) {
         pieceMap.init();
@@ -100,6 +129,7 @@ Java_com_example_janggi_core_FairyStockfish_nativeInit(
 
     gEngine->stop();
     gEngine->wait_for_search_finished();
+    clearEngineCallbacks();
 
     Options["UCI_Variant"] = std::string("janggimodern");
     Options["Threads"] = std::to_string(std::max(1, int(threads)));
@@ -111,15 +141,19 @@ Java_com_example_janggi_core_FairyStockfish_nativeInit(
     gEngine->load_networks();
     gEngine->resize_threads();
     gEngine->search_clear();
+    gLoadedNnuePath = nnuePath;
+    gEngineReady = true;
     return JNI_TRUE;
 }
 
 JNIEXPORT void JNICALL
 Java_com_example_janggi_core_FairyStockfish_nativeNewGame(JNIEnv*, jobject) {
+    if (gEngine) gEngine->stop();
     std::lock_guard<std::mutex> lock(gSearchMutex);
     if (gEngine) {
         gEngine->stop();
         gEngine->wait_for_search_finished();
+        clearEngineCallbacks();
         gEngine->search_clear();
     }
 }
@@ -136,9 +170,6 @@ Java_com_example_janggi_core_FairyStockfish_nativeSearch(
     JNIEnv* env, jobject /*thiz*/,
     jstring fenJ, jstring historyMovesJ, jstring banMovesJ,
     jint multiPv, jint moveTimeMs, jint maxDepth) {
-    if (!gEngine) {
-        return env->NewStringUTF("");
-    }
     const char* fenC = env->GetStringUTFChars(fenJ, nullptr);
     const char* histC = env->GetStringUTFChars(historyMovesJ, nullptr);
     const char* banC = env->GetStringUTFChars(banMovesJ, nullptr);
@@ -149,27 +180,57 @@ Java_com_example_janggi_core_FairyStockfish_nativeSearch(
     if (histC) env->ReleaseStringUTFChars(historyMovesJ, histC);
     if (banC) env->ReleaseStringUTFChars(banMovesJ, banC);
 
-    gEngine->stop();
+    if (gEngine) gEngine->stop();
     std::lock_guard<std::mutex> lock(gSearchMutex);
-    if (!gEngine) return env->NewStringUTF("");
+    if (!gEngine || !gEngineReady) return env->NewStringUTF("");
     gEngine->wait_for_search_finished();
-
-    int wantedPv = std::max(1, int(multiPv));
-    Options["MultiPV"] = std::to_string(wantedPv);
 
     std::vector<std::string> histMoves = splitTokens(histStr);
     gEngine->set_position(fen, histMoves, false);
+
+    // Verify all history moves were applied: if any move was rejected by UCI::to_move,
+    // game_ply() will not match histMoves.size(). Return empty so caller retries with direct FEN.
+    if (!histMoves.empty()) {
+        int expectedPly = int(histMoves.size());
+        // FEN ends with "... 0 1" so base ply is 0 (white) or 1 (black)
+        int actualPly = gEngine->position().game_ply();
+        if (actualPly < expectedPly) {
+            return env->NewStringUTF("");
+        }
+    }
+
+    // Check legal moves before searching.
+    MoveList<LEGAL> legal(gEngine->position());
+    if (legal.size() == 0) {
+        return env->NewStringUTF("");
+    }
+
+    int wantedPv = std::max(1, std::min(int(multiPv), int(legal.size())));
+    Options["MultiPV"] = std::to_string(wantedPv);
 
     Search::LimitsType limits;
     limits.startTime = now();
     if (moveTimeMs > 0) limits.movetime = moveTimeMs;
     if (maxDepth > 0) limits.depth = maxDepth;
 
+    std::vector<Move> banned;
     for (std::string& bm : splitTokens(banStr)) {
         Move m = UCI::to_move(gEngine->position(), bm);
-        if (m != MOVE_NONE) {
-            limits.banmoves.push_back(m);
+        if (m != MOVE_NONE && std::find(banned.begin(), banned.end(), m) == banned.end()) {
+            banned.push_back(m);
         }
+    }
+    // Never ban all legal moves (e.g. forced check evasion under perpetual check).
+    size_t unbannedLegal = 0;
+    for (const auto& m : legal) {
+        if (std::find(banned.begin(), banned.end(), Move(m)) == banned.end()) {
+            unbannedLegal++;
+        }
+    }
+    if (unbannedLegal > 0) {
+        limits.banmoves = std::move(banned);
+        wantedPv = std::max(1, std::min(wantedPv, int(unbannedLegal)));
+        Options["MultiPV"] = std::to_string(wantedPv);
     }
 
     std::map<int, PvLine> latestByPv;
@@ -200,6 +261,7 @@ Java_com_example_janggi_core_FairyStockfish_nativeSearch(
 
     gEngine->go(limits);
     gEngine->wait_for_search_finished();
+    clearEngineCallbacks();
 
     std::ostringstream out;
     for (const auto& kv : latestByPv) {

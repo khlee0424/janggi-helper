@@ -39,17 +39,18 @@ class RepetitionTracker {
     /**
      * 새 확정 보드(now)를 반영하고 현재 차례 추정값·히스토리·반복 금지수 목록을 반환한다.
      * targetSide: 추천수를 계산할 진영(일반적으로 내 진영 bottom)
+     * currentTurn: 광원/장군 등으로 판별한 실제 현재 차례(0이면 자동 추정)
      */
-    fun observe(now: IntArray, bottom: Int, targetSide: Int = bottom): StateSnapshot {
+    fun observe(now: IntArray, bottom: Int, targetSide: Int = bottom, currentTurn: Int = 0): StateSnapshot {
         val prev = lastBoard
         if (prev == null || bottom != bottomSide || totalPieces(now) > totalPieces(prev)) {
             // 첫 캡처이거나 진영 변경 또는 새 대국 시작(기물 수 증가)
-            val initTurn = if (isInitial32(now)) CHO else 0
+            val initTurn = if (currentTurn != 0) currentTurn else if (Vision.isInitial32(now)) CHO else 0
             startAnchor(now, bottom, if (initTurn != 0) initTurn else targetSide)
             return buildSnapshot(now, bottom, targetSide, initTurn)
         }
         if (now.contentEquals(prev)) {
-            return buildSnapshot(now, bottom, targetSide, 0)
+            return buildSnapshot(now, bottom, targetSide, currentTurn)
         }
 
         val prevCount = totalPieces(prev)
@@ -58,12 +59,12 @@ class RepetitionTracker {
         when {
             diff == null -> {
                 // 3수 이상 건너뛰었거나 무르기 등: 현재 시점을 새 기준점으로 재설정
-                startAnchor(now, bottom, targetSide)
-                return buildSnapshot(now, bottom, targetSide, 0)
+                startAnchor(now, bottom, if (currentTurn != 0) currentTurn else targetSide)
+                return buildSnapshot(now, bottom, targetSide, currentTurn)
             }
             diff.captureOccurred || nowCount < prevCount -> {
                 // 기물 포획 발생 -> 불가역 변화이므로 반복 카운트 초기화
-                val nextTurn = -diff.lastMover
+                val nextTurn = if (currentTurn != 0) currentTurn else -diff.lastMover
                 startAnchor(now, bottom, nextTurn)
                 return buildSnapshot(now, bottom, targetSide, nextTurn)
             }
@@ -246,15 +247,5 @@ class RepetitionTracker {
         var c = 0
         for (v in sq) if (v != 0) c++
         return c
-    }
-
-    private fun isInitial32(sq: IntArray): Boolean {
-        if (totalPieces(sq) != 32) return false
-        // 양쪽 궁이 초기 위치 (1,4) 와 (8,4) 에 있고 졸/병 10개가 3행·6행 초기열에 있는지 확인
-        if (abs(sq[1 * 9 + 4]) != PK || abs(sq[8 * 9 + 4]) != PK) return false
-        for (col in 0..8 step 2) {
-            if (abs(sq[3 * 9 + col]) != PP || abs(sq[6 * 9 + col]) != PP) return false
-        }
-        return true
     }
 }

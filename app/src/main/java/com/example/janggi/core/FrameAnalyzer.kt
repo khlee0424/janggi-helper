@@ -38,20 +38,24 @@ class FrameAnalyzer(
     sealed class Result {
         object NotBoard : Result()
         object Transient : Result()
-        object Pending : Result()
+        class Pending(val boardChanged: Boolean) : Result()
         object Unchanged : Result()
-        class Stable(val board: IntArray, val bottom: Int) : Result()
+        class Stable(val board: IntArray, val bottom: Int, val turn: Int) : Result()
     }
 
     private var fails = 0
     private var candidate: IntArray? = null
+    private var candidateTurn = 0
     private var candidateCount = 0
     var stable: IntArray? = null
+        private set
+    var stableTurn: Int = 0
         private set
 
     /** 일시정지·재개·다시 인식·화면 전환 시: 확정 국면을 버려 다음 프레임에서 반드시 새로 수읽기 */
     fun resetState() {
-        fails = 0; candidate = null; candidateCount = 0; stable = null
+        fails = 0; candidate = null; candidateTurn = 0; candidateCount = 0
+        stable = null; stableTurn = 0
     }
 
     fun resetAll() { resetState(); info = null }
@@ -75,7 +79,7 @@ class FrameAnalyzer(
         val (rec, rf) = Vision.recognize(frame, gi)
         val board = rec.board
         if (board == null) {
-            candidate = null; candidateCount = 0
+            candidate = null; candidateTurn = 0; candidateCount = 0
             fails++
             if (fails >= 4) { resetState(); info = null; return Result.NotBoard }
             return Result.Transient
@@ -87,11 +91,23 @@ class FrameAnalyzer(
             onGridChanged(ni)
         }
 
-        if (candidate != null && candidate!!.contentEquals(board)) candidateCount++
-        else { candidate = board; candidateCount = 1 }
-        if (candidateCount < 2) return Result.Pending
-        if (stable != null && stable!!.contentEquals(board)) return Result.Unchanged
+        val turn = Vision.determineTurn(frame, gi.grid, board, rec.bottom)
+        if (candidate != null && candidate!!.contentEquals(board) && candidateTurn == turn) {
+            candidateCount++
+        } else {
+            candidate = board
+            candidateTurn = turn
+            candidateCount = 1
+        }
+        if (candidateCount < 2) {
+            val changed = stable != null && (!stable!!.contentEquals(board) || stableTurn != turn)
+            return Result.Pending(changed)
+        }
+        if (stable != null && stable!!.contentEquals(board) && stableTurn == turn) {
+            return Result.Unchanged
+        }
         stable = board
-        return Result.Stable(board, rec.bottom)
+        stableTurn = turn
+        return Result.Stable(board, rec.bottom, turn)
     }
 }

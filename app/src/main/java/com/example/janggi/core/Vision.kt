@@ -69,6 +69,18 @@ object Px {
         return r > b + 50 && g * 100 < r * 55
     }
 
+    /** 황금 팔각 기물의 짙은 호박색 테두리(g/r > 0.68)가 빨강(한) 글자로 오인되지 않도록 분리한 투표용 판정 */
+    fun isRedInkVote(p: Int): Boolean {
+        val r = red(p); val g = grn(p); val b = blu(p)
+        return r > g + 45 && r > b + 50 && g * 100 < r * 60
+    }
+
+    /** 마지막 착수 기물 주변의 따뜻한 연노랑 광원(할로) 픽셀 판정 */
+    fun isGlow(p: Int): Boolean {
+        val r = red(p); val g = grn(p); val b = blu(p)
+        return r >= 228 && g >= 208 && b >= 132 && (r - b) >= 25 && r >= g && g >= b
+    }
+
     fun isBlueInk(p: Int): Boolean {
         val r = red(p); val g = grn(p); val b = blu(p)
         return b > r + 25 && b > g + 15
@@ -209,7 +221,7 @@ object Vision {
                                 when {
                                     Px.isBlue(p) && lum < 155f -> inkBlue++
                                     Px.isGreen(p) && lum < 120f -> inkGreen++
-                                    Px.isRed(p) && lum < 155f -> inkRed++
+                                    Px.isRedInkVote(p) && lum < 155f -> inkRed++
                                 }
                             }
                         }
@@ -309,8 +321,13 @@ object Vision {
         return 1f - dot
     }
 
-    /** 정규화 코사인 거리 허용 임계값 */
-    const val COS_THR = 0.48f
+    /** 정규화 코사인 거리 허용 임계값 (포->마/차 오인식 차단) */
+    const val COS_THR = 0.30f
+
+    private fun inSidePalace(r: Int, c: Int, side: Int, bottom: Int): Boolean {
+        if (c !in 3..5) return false
+        return if (side == bottom) r in 7..9 else r in 0..2
+    }
 
     private fun recognizeWith(f: Frame, g: Grid, rf: Float): Recognition {
         val classic = Builtin.classicNorm
@@ -319,40 +336,149 @@ object Vision {
         val board = IntArray(90)
         val featBuf = FloatArray(FEAT_N * FEAT_N)
         var total = 0f
+        var pieceCount = 0
         for (r in 0..9) for (c in 0..8) {
             if (!isPresent(f, g, r, c)) continue
             val (skin, side) = classifySkinAndSide(f, g, r, c)
             if (side == 0) return Recognition(null, 0, 0f, "기물 색 판별 실패 ($r,$c)")
             disc(f, g.cx(c), g.cy(r), radius(g, rf), skin, featBuf)
             val normFeat = Builtin.normalize(featBuf)
-            val skinTbl = when (skin) {
-                SKIN_GEM -> gem
-                SKIN_GOLD -> gold
-                else -> null
-            }
             var bestT = 0; var bestD = Float.MAX_VALUE; var secondD = Float.MAX_VALUE
             for (t in 1..7) {
                 val key = templateKey(side, t)
-                val tmClassic = classic[key]
-                val tmSkin = skinTbl?.get(key)
-                var d = Float.MAX_VALUE
-                if (tmClassic != null) d = min(d, cosDistNorm(normFeat, tmClassic))
-                if (tmSkin != null) d = min(d, cosDistNorm(normFeat, tmSkin))
+                val tm = when (skin) {
+                    SKIN_GEM -> gem[key]
+                    SKIN_GOLD -> gold[key] ?: classic[key]
+                    else -> classic[key]
+                } ?: continue
+                val d = cosDistNorm(normFeat, tm)
                 if (d < bestD) { secondD = bestD; bestD = d; bestT = t }
                 else if (d < secondD) { secondD = d }
             }
-            val accepted = bestT != 0 && (bestD <= COS_THR || (bestD <= 0.58f && secondD - bestD >= 0.08f))
+            val accepted = bestT != 0 && (bestD <= COS_THR || (bestD <= 0.36f && secondD - bestD >= 0.12f))
             if (!accepted) return Recognition(null, 0, 0f, "기물 인식 실패 ($r,$c)")
             board[r * 9 + c] = bestT * side
             total += bestD
+            pieceCount++
         }
-        var kc = -1; var kh = -1
+        var kcRow = -1; var kcCol = -1; var khRow = -1; var khCol = -1
         var nc = 0; var nh = 0
-        for (i in 0 until 90) { if (board[i] == PK) { kc = i / 9; nc++ }; if (board[i] == -PK) { kh = i / 9; nh++ } }
+        for (i in 0 until 90) {
+            when (board[i]) {
+                PK -> { kcRow = i / 9; kcCol = i % 9; nc++ }
+                -PK -> { khRow = i / 9; khCol = i % 9; nh++ }
+            }
+        }
         if (nc != 1 || nh != 1) return Recognition(null, 0, 0f, "궁 인식 이상 (애니메이션 중?)")
-        // 아래쪽 진영 = 5행 이상에 궁이 있는 쪽
-        val bottom = if (kc >= 5 && kh < 5) CHO else if (kh >= 5 && kc < 5) HAN else return Recognition(null, 0, 0f, "궁 위치 이상")
+        // 아래쪽 진영 = 7~9행 궁성 안에 궁이 있는 쪽
+        val bottom = if (kcRow in 7..9 && khRow in 0..2) CHO
+        else if (khRow in 7..9 && kcRow in 0..2) HAN
+        else return Recognition(null, 0, 0f, "궁 위치 이상")
+
+        // 궁·사 궁성 범위 및 진영별 기물 수 상한 검증 (오인식 국면 원천 차단)
+        if (!inSidePalace(kcRow, kcCol, CHO, bottom) || !inSidePalace(khRow, khCol, HAN, bottom)) {
+            return Recognition(null, 0, 0f, "기물 수/궁성 위치 이상")
+        }
+        val choCnt = IntArray(8)
+        val hanCnt = IntArray(8)
+        for (i in 0 until 90) {
+            val p = board[i]
+            if (p == 0) continue
+            val t = abs(p)
+            val s = sideOf(p)
+            if (t == PA && !inSidePalace(i / 9, i % 9, s, bottom)) {
+                return Recognition(null, 0, 0f, "기물 수/궁성 위치 이상")
+            }
+            if (s == CHO) choCnt[t]++ else hanCnt[t]++
+        }
+        val limits = intArrayOf(0, 1, 2, 2, 2, 2, 2, 5)
+        for (t in 1..7) {
+            if (choCnt[t] > limits[t] || hanCnt[t] > limits[t]) {
+                return Recognition(null, 0, 0f, "기물 수/궁성 위치 이상")
+            }
+        }
+        if (pieceCount < 2) return Recognition(null, 0, 0f, "기물 수/궁성 위치 이상")
         return Recognition(board, bottom, total, "")
+    }
+
+    /** 기물 외곽 링(0.30..0.56*cell)의 연노랑 광원(할로) 비율을 반환 */
+    fun pieceGlowScore(f: Frame, g: Grid, r: Int, c: Int): Float {
+        val cell = min(g.dx, g.dy)
+        if (cell < 8f) return 0f
+        val cx = g.cx(c); val cy = g.cy(r)
+        val rIn = 0.30f * cell
+        val rIn2 = rIn * rIn
+        val rOut = 0.56f * cell
+        val rOut2 = rOut * rOut
+        val step = max(1f, rOut / 12f)
+        var tot = 0; var glow = 0
+        var y = -rOut
+        while (y <= rOut) {
+            var x = -rOut
+            while (x <= rOut) {
+                val d2 = x * x + y * y
+                if (d2 in rIn2..rOut2) {
+                    val xi = (cx + x).roundToInt(); val yi = (cy + y).roundToInt()
+                    if (xi in 0 until f.width && yi in 0 until f.height) {
+                        tot++
+                        if (Px.isGlow(f.pixel(xi, yi))) glow++
+                    }
+                }
+                x += step
+            }
+            y += step
+        }
+        return if (tot == 0) 0f else glow.toFloat() / tot
+    }
+
+    /** 광원(할로)이 가장 강한 마지막 착수 기물의 진영(CHO/HAN) 반환. 뚜렷한 광원이 없으면 0 */
+    fun detectLastMoverByGlow(f: Frame, g: Grid, board: IntArray): Int {
+        var maxCho = 0f
+        var maxHan = 0f
+        for (i in 0 until 90) {
+            val p = board[i]
+            if (p == 0) continue
+            val sc = pieceGlowScore(f, g, i / 9, i % 9)
+            if (p > 0) {
+                if (sc > maxCho) maxCho = sc
+            } else {
+                if (sc > maxHan) maxHan = sc
+            }
+        }
+        return when {
+            maxCho >= 0.10f && maxCho >= maxHan * 1.8f -> CHO
+            maxHan >= 0.10f && maxHan >= maxCho * 1.8f -> HAN
+            else -> 0
+        }
+    }
+
+    /** 초기 32개 배치(양쪽 궁 (1,4)/(8,4) + 졸/병 10개 제자리) 여부 */
+    fun isInitial32(sq: IntArray): Boolean {
+        var tot = 0
+        for (v in sq) if (v != 0) tot++
+        if (tot != 32) return false
+        if (abs(sq[1 * 9 + 4]) != PK || abs(sq[8 * 9 + 4]) != PK) return false
+        for (col in 0..8 step 2) {
+            if (abs(sq[3 * 9 + col]) != PP || abs(sq[6 * 9 + col]) != PP) return false
+        }
+        return true
+    }
+
+    /**
+     * 현재 착수할 차례(CHO/HAN) 판별:
+     * 1) 상대 궁 장군이면 상대 차례, 내 궁 장군이면 내 차례
+     * 2) 마지막 착수 기물 광원(할로)이 있으면 그 반대편 차례
+     * 3) 초기 32기물 배치(광원 없음)면 선공 초(CHO) 차례
+     * 4) 그 외에는 내(bottom) 차례로 간주
+     */
+    fun determineTurn(f: Frame, g: Grid, board: IntArray, bottom: Int): Int {
+        val pos = Position(board, bottom)
+        if (MoveGen.isInCheck(pos, -bottom)) return -bottom
+        if (MoveGen.isInCheck(pos, bottom)) return bottom
+        val lastMover = detectLastMoverByGlow(f, g, board)
+        if (lastMover != 0) return -lastMover
+        if (isInitial32(board)) return CHO
+        return bottom
     }
 
     /**
@@ -374,18 +500,36 @@ object Vision {
         return tot > 0 && tan >= 0.6 * tot
     }
 
-    /** 반지름 비율을 바꿔 보며 가장 잘 맞는 결과를 선택. hint 가 있으면 먼저 시도 */
+    /** 안전한 반지름 비율(0.24..0.30)만 사용해 가장 잘 맞는 결과를 선택 */
     fun recognize(f: Frame, info: GridInfo): Pair<Recognition, Float> {
-        val cands = ArrayList<Float>()
-        cands.add(info.rf)
-        for (x in floatArrayOf(0.28f, 0.24f, 0.32f, 0.21f, 0.36f)) if (x != info.rf) cands.add(x)
-        var best: Recognition? = null; var bestRf = info.rf
+        val safeRadii = floatArrayOf(0.28f, 0.26f, 0.30f, 0.24f)
+        val cands = ArrayList<Float>(4)
+        val hintInSafe = info.rf in 0.24f..0.30f
+        if (hintInSafe) cands.add(info.rf)
+        for (x in safeRadii) if (x != info.rf || !hintInSafe) cands.add(x)
+
+        var best: Recognition? = null
+        var bestRf = cands[0]
         var lastErr: Recognition? = null
+
         for ((i, rf) in cands.withIndex()) {
             val r = recognizeWith(f, info.grid, rf)
-            if (r.board == null) { lastErr = lastErr ?: r; if (i == 0) lastErr = r; continue }
-            if (i == 0) return Pair(r, rf)  // 기존 설정이 통과하면 그대로 사용
-            if (best == null || r.totalDist < best.totalDist) { best = r; bestRf = rf }
+            val b = r.board
+            if (b == null) {
+                if (lastErr == null || i == 0) lastErr = r
+                continue
+            }
+            var pieceCount = 0
+            for (v in b) if (v != 0) pieceCount++
+            val avgDist = r.totalDist / maxOf(1, pieceCount)
+            if (best == null || r.totalDist < best.totalDist) {
+                best = r
+                bestRf = rf
+            }
+            // 첫 후보가 0.28f(또는 평균 거리 매우 양호 <= 0.12f)이면 즉시 반환
+            if (i == 0 && avgDist <= 0.12f) return Pair(r, rf)
+            // 0.28f 가 아닌 hint 였다면 최소한 0.28f 까지는 비교해 최적 반지름 선택
+            if (rf == 0.28f && avgDist <= 0.12f) return Pair(best, bestRf)
         }
         return Pair(best ?: lastErr!!, bestRf)
     }
@@ -566,21 +710,5 @@ object Vision {
         val tm = arrayOfNulls<FloatArray>(16)
         for (k in 0 until 16) if (cnt[k] > 0) tm[k] = FloatArray(sum[k].size) { sum[k][it] / cnt[k] }
         return tm
-    }
-}
-
-/** 보드 변화로 직전에 둔 쪽을 보고 현재 차례를 추정. 알 수 없으면 0 */
-object Turn {
-    fun infer(prev: IntArray?, now: IntArray): Int {
-        if (prev == null) return 0
-        var mover = 0
-        for (i in 0 until 90) {
-            if (now[i] != 0 && now[i] != prev[i]) {
-                val s = sideOf(now[i])
-                if (mover != 0 && mover != s) return 0
-                mover = s
-            }
-        }
-        return -mover
     }
 }

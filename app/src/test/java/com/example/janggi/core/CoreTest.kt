@@ -110,7 +110,7 @@ class CoreTest {
     }
 
     @Test fun proBookLoadedAndMatchesSetups() {
-        assertTrue("ProBook should contain >5000 positions", ProBook.size() > 5000)
+        assertTrue("ProBook should contain >25000 positions, got ${ProBook.size()}", ProBook.size() > 25000)
         // 초 하단 및 한 하단(180도 회전) 모두 동일하게 프로 9단 포진 북 조회 가능 검증
         val posChoBottom = Position(Layouts.initial("EHEH", "EHEH", CHO), CHO)
         val entriesCho = ProBook.lookup(posChoBottom, CHO)
@@ -321,37 +321,22 @@ class CoreTest {
         val redGem = frame("skin_red_gem.jpg")     // 1024x510 (rows 0..4, HAN)
         val goldCho = frame("skin_gold_cho.jpg")   // 1024x508 (rows 0..4, CHO)
 
-        // 1) 상단 에메랄드 보석 초(4행) + 빈 1행 + 하단 루비 보석 한(5행) = 10x9 전체 보석 장기판!
+        // 1) 상단 에메랄드 보석 초(0..3행) + 빈 4행 + 하단 루비 보석 한(5..9행, 궁이 8행 궁성에 오도록 정방향 배치)
         run {
-            val w = greenGem.width
-            val padTop = 180; val padBot = 240
-            val gapH = 90
-            val h = padTop + greenGem.height + gapH + redGem.height + padBot
-            val px = IntArray(w * h) { 0xFF202020.toInt() }
-            for (y in 0 until greenGem.height) for (x in 0 until w) px[(padTop + y) * w + x] = greenGem.pixel(x, y)
-            // 빈 4행 채우기: greenGem의 y=412(기물 없는 순수 나무결+세로선 구간) 반복 + 중앙에 가로선 1줄
-            for (y in 0 until gapH) {
-                val isHLine = (y == 37 || y == 38)
-                for (x in 0 until w) {
-                    px[(padTop + greenGem.height + y) * w + x] =
-                        if (isHLine && x in 53..(w - 54)) 0xFF2B2214.toInt() else greenGem.pixel(x, 412)
-                }
-            }
-            for (y in 0 until redGem.height) for (x in 0 until w) px[(padTop + greenGem.height + gapH + y) * w + x] = redGem.pixel(x, y)
-            val fullGem = ArrayFrame(w, h, px)
+            val fullGem = buildStitchedFullGem()
+            val w = fullGem.width; val h = fullGem.height
             val (g, err) = Vision.detectGrid(fullGem)
             assertNotNull("Gem full board detectGrid failed: $err", g)
             assertTrue("boardPresent must be true on gem board", Vision.boardPresent(fullGem, g!!))
             val (rec, rf) = Vision.recognize(fullGem, GridInfo(w, h, g, Vision.RF))
             assertNotNull("Gem full board recognize failed: ${rec.err}", rec.board)
             assertEquals("Bottom side must be HAN", HAN, rec.bottom)
-            // 기대 기물 검증: 초(상단 0..3행) 16개 + 한(하단 5..9행) 16개 = 32개
             val b = rec.board!!
             assertEquals(PR, b[0 * 9 + 0]); assertEquals(PH, b[0 * 9 + 1]); assertEquals(PE, b[0 * 9 + 2])
             assertEquals(PA, b[0 * 9 + 3]); assertEquals(PK, b[1 * 9 + 4]); assertEquals(PC, b[2 * 9 + 1])
             assertEquals(PP, b[3 * 9 + 7])
-            assertEquals(-PE, b[5 * 9 + 2]); assertEquals(-PK, b[6 * 9 + 4]); assertEquals(-PR, b[7 * 9 + 0])
-            assertEquals(-PP, b[9 * 9 + 7])
+            assertEquals(-PP, b[5 * 9 + 7]); assertEquals(-PR, b[7 * 9 + 0]); assertEquals(-PC, b[7 * 9 + 4])
+            assertEquals(-PK, b[8 * 9 + 4]); assertEquals(-PE, b[9 * 9 + 2])
             println("GEM full board recognized 100%! rf=$rf dist=${rec.totalDist}")
 
             // 인식된 보석 기물 보드로 실제 수읽기까지 정상 동작 확인
@@ -421,5 +406,231 @@ class CoreTest {
             val snap = tracker.observe(b, HAN, HAN)
             assertTrue("uciHistory must stay bounded", snap.uciHistory.size <= 242)
         }
+    }
+
+    private fun buildStitchedFullGem(): ArrayFrame {
+        val greenGem = frame("skin_green_gem.jpg") // rows 0..3, row height ~101px
+        val redGem = frame("skin_red_gem.jpg")     // rows 0..4, centers at y=50.5+r*101.2
+        val w = greenGem.width
+        val padTop = 180; val padBot = 240; val gapH = 90
+        val bandH = 101
+        val h = padTop + greenGem.height + gapH + bandH * 5 + padBot
+        val px = IntArray(w * h) { 0xFF202020.toInt() }
+        for (y in 0 until greenGem.height) for (x in 0 until w) px[(padTop + y) * w + x] = greenGem.pixel(x, y)
+        for (y in 0 until gapH) {
+            val isHLine = (y == 37 || y == 38)
+            for (x in 0 until w) {
+                px[(padTop + greenGem.height + y) * w + x] =
+                    if (isHLine && x in 53..(w - 54)) 0xFF2B2214.toInt() else greenGem.pixel(x, 412)
+            }
+        }
+        // 글자 방향은 정방향으로 유지하고 5개 행(0..4)을 역순 배치해 漢 궁을 실제 하단 궁성(8행)에 위치
+        for (destRow in 0..4) {
+            val srcRow = 4 - destRow
+            val srcY0 = (srcRow * 101.2f).toInt()
+            val dstY0 = padTop + greenGem.height + gapH + destRow * bandH
+            for (dy in 0 until bandH) {
+                val sy = (srcY0 + dy).coerceIn(0, redGem.height - 1)
+                for (x in 0 until w) px[(dstY0 + dy) * w + x] = redGem.pixel(x, sy)
+            }
+        }
+        return ArrayFrame(w, h, px)
+    }
+
+    private fun maskGlowHalo(src: Frame, g: Grid, r: Int, c: Int, woodColor: Int): ArrayFrame {
+        val px = IntArray(src.width * src.height) { src.pixel(it % src.width, it / src.width) }
+        val cell = minOf(g.dx, g.dy)
+        val cx = g.cx(c); val cy = g.cy(r)
+        val rOut = 0.62f * cell
+        val x0 = (cx - rOut).toInt().coerceAtLeast(0)
+        val x1 = (cx + rOut).toInt().coerceAtMost(src.width - 1)
+        val y0 = (cy - rOut).toInt().coerceAtLeast(0)
+        val y1 = (cy + rOut).toInt().coerceAtMost(src.height - 1)
+        for (y in y0..y1) {
+            for (x in x0..x1) {
+                val p = px[y * src.width + x]
+                if (Px.isGlow(p)) px[y * src.width + x] = woodColor
+            }
+        }
+        return ArrayFrame(src.width, src.height, px)
+    }
+
+    @Test fun glowTurnDetectionAcrossSkinsAndInitial() {
+        // 1) 사용자가 첨부한 실제 광원 기물 크롭(8ps6lg.jpg) 광원 점수 검증
+        val glowCrop = frame("glow_piece.jpg")
+        val cropCell = minOf(glowCrop.width, glowCrop.height) * 0.82f
+        val cropGrid = Grid(glowCrop.width / 2f, glowCrop.height * 0.47f, cropCell, cropCell)
+        val cropScore = Vision.pieceGlowScore(glowCrop, cropGrid, 0, 0)
+        println("glow_piece.jpg halo score = $cropScore")
+        assertTrue("glow_piece.jpg must have halo score > 0.20f, got $cropScore", cropScore > 0.20f)
+
+        // 2) 초기 배치(광원 없음) -> detectLastMoverByGlow == 0, determineTurn == CHO (선공)
+        val start = frame("start.jpg")
+        val sg = Vision.detectGrid(start).first!!
+        val sRec = Vision.recognize(start, GridInfo(start.width, start.height, sg, Vision.RF)).first
+        assertNotNull(sRec.err, sRec.board)
+        val sBoard = sRec.board!!
+        assertEquals(0, Vision.detectLastMoverByGlow(start, sg, sBoard))
+        assertEquals(CHO, Vision.determineTurn(start, sg, sBoard, sRec.bottom))
+
+        // 3) 보석 스킨 전체 장기판: (3,7) 녹색 초 졸에 광원, (7,0) 빨강 한 차에 광원
+        val fullGem = buildStitchedFullGem()
+        val gg = Vision.detectGrid(fullGem).first!!
+        val gRec = Vision.recognize(fullGem, GridInfo(fullGem.width, fullGem.height, gg, Vision.RF)).first
+        assertNotNull(gRec.err, gRec.board)
+        val gBoard = gRec.board!!
+        val wood = 0xFFD1B667.toInt() // RGB(209,182,103) 일반 나무판
+
+        // 초 졸(3,7) 광원만 남김 -> 마지막 수 CHO -> 다음 차례 HAN
+        val onlyChoGlow = maskGlowHalo(fullGem, gg, 7, 0, wood)
+        assertEquals(CHO, Vision.detectLastMoverByGlow(onlyChoGlow, gg, gBoard))
+        assertEquals(HAN, Vision.determineTurn(onlyChoGlow, gg, gBoard, gRec.bottom))
+
+        // 한 차(7,0) 광원만 남김 -> 마지막 수 HAN -> 다음 차례 CHO
+        val onlyHanGlow = maskGlowHalo(fullGem, gg, 3, 7, wood)
+        assertEquals(HAN, Vision.detectLastMoverByGlow(onlyHanGlow, gg, gBoard))
+        assertEquals(CHO, Vision.determineTurn(onlyHanGlow, gg, gBoard, gRec.bottom))
+    }
+
+    @Test fun cannonPinAndCannonCheckNeverBlunderBlocker() {
+        val engine = Engine()
+
+        // 1) 직선 포 핀: 상대 초 포(0,4), 다리(3,4), 우리 한 차(7,4)=유일한 방어막, 우리 한 궁(8,4)
+        //    (초 궁은 4열 밖 (1,3)에 배치해 실제 핀 성립!)
+        //    (7,4)가 4열(col=4)을 벗어나는 수는 포 장군 자살수이므로 1·2순위 모두 절대 추천하면 안 됨!
+        val rookPin = Position(IntArray(90), HAN).apply {
+            sq[0 * 9 + 4] = PC   // 초 포
+            sq[3 * 9 + 4] = PP   // 다리
+            sq[7 * 9 + 4] = -PR  // 한 차 (유일 방어막)
+            sq[8 * 9 + 4] = -PK  // 한 궁
+            sq[1 * 9 + 3] = PK   // 초 궁 (4열 밖)
+        }
+        val rookPinMoves = engine.searchTopMoves(rookPin, HAN, timeMs = 500, topK = 2)
+        assertTrue(rookPinMoves.isNotEmpty())
+        for (cand in rookPinMoves) {
+            if (cand.from == 7 * 9 + 4) {
+                assertEquals("Pinned rook on (7,4) must stay on file 4", 4, cand.to % 9)
+            }
+            val after = rookPin.copy().apply { sq[cand.to] = sq[cand.from]; sq[cand.from] = 0 }
+            assertFalse("Candidate $cand must not expose king to cannon check", MoveGen.isInCheck(after, HAN))
+        }
+
+        // 2) 포가 포를 막는 핀: 상대 초 포(0,4), 다리(3,4), 우리 한 포(7,4), 우리 한 궁(8,4)
+        val cannonPin = Position(IntArray(90), HAN).apply {
+            sq[0 * 9 + 4] = PC
+            sq[3 * 9 + 4] = PP
+            sq[7 * 9 + 4] = -PC
+            sq[8 * 9 + 4] = -PK
+            sq[1 * 9 + 3] = PK   // 초 궁 (4열 밖)
+        }
+        val cannonPinMoves = engine.searchTopMoves(cannonPin, HAN, timeMs = 500, topK = 2)
+        assertTrue(cannonPinMoves.isNotEmpty())
+        for (cand in cannonPinMoves) {
+            if (cand.from == 7 * 9 + 4) {
+                assertEquals("Pinned cannon on (7,4) must stay on file 4", 4, cand.to % 9)
+            }
+            val after = cannonPin.copy().apply { sq[cand.to] = sq[cand.from]; sq[cand.from] = 0 }
+            assertFalse("Candidate $cand must not leave king in check", MoveGen.isInCheck(after, HAN))
+        }
+
+        // 3) 궁성 대각선 포 장군: 초 포(7,3), 다리 한 사(8,4), 한 궁(9,5)
+        val diagChk = Position(IntArray(90), HAN).apply {
+            sq[7 * 9 + 3] = PC
+            sq[8 * 9 + 4] = -PA
+            sq[9 * 9 + 5] = -PK
+            sq[1 * 9 + 4] = PK
+        }
+        assertTrue("King at (9,5) must be in diagonal cannon check", MoveGen.isInCheck(diagChk, HAN))
+        val dummyFrame = ArrayFrame(100, 100, IntArray(100 * 100) { 0xFFD1B667.toInt() })
+        assertEquals("Turn must be HAN when HAN king is in cannon check", HAN,
+            Vision.determineTurn(dummyFrame, Grid(0f, 0f, 10f, 10f), diagChk.sq, HAN))
+        val diagEvasions = engine.searchTopMoves(diagChk, HAN, timeMs = 500, topK = 2)
+        assertTrue("Diagonal cannon check must return evasions", diagEvasions.isNotEmpty())
+        for (cand in diagEvasions) {
+            assertFalse("Cannot pass while in diagonal cannon check", cand.isPass)
+            val after = diagChk.copy().apply { sq[cand.to] = sq[cand.from]; sq[cand.from] = 0 }
+            assertFalse("Move $cand must resolve diagonal cannon check", MoveGen.isInCheck(after, HAN))
+        }
+
+        // 4) 직선 포 장군: 초 포(2,4), 다리(5,4), 한 궁(8,4)
+        val orthChk = Position(IntArray(90), HAN).apply {
+            sq[2 * 9 + 4] = PC
+            sq[5 * 9 + 4] = PP
+            sq[8 * 9 + 4] = -PK
+            sq[1 * 9 + 3] = PK
+            sq[8 * 9 + 3] = -PA
+        }
+        assertTrue(MoveGen.isInCheck(orthChk, HAN))
+        val orthEvasions = engine.searchTopMoves(orthChk, HAN, timeMs = 500, topK = 2)
+        assertTrue(orthEvasions.isNotEmpty())
+        for (cand in orthEvasions) {
+            assertFalse(cand.isPass)
+            val after = orthChk.copy().apply { sq[cand.to] = sq[cand.from]; sq[cand.from] = 0 }
+            assertFalse("Move $cand must resolve orthogonal cannon check", MoveGen.isInCheck(after, HAN))
+        }
+
+        // 5) Vision.recognize 가 위험한 구 반지름(0.21f / 0.36f) 힌트가 들어와도 0.28f로 교정해 포->마 오인식을 차단
+        val start = frame("start.jpg")
+        val sg = Vision.detectGrid(start).first!!
+        val expStart = Layouts.initial("EHEH", "EHEH", HAN)
+        for (badHint in floatArrayOf(0.21f, 0.36f)) {
+            val (r, chosenRf) = Vision.recognize(start, GridInfo(start.width, start.height, sg, badHint))
+            assertNotNull("start.jpg with hint $badHint failed: ${r.err}", r.board)
+            assertArrayEquals("Must not misrecognize any piece with stale hint $badHint", expStart, r.board)
+            assertTrue("Chosen rf must stay in safe range 0.24..0.30, got $chosenRf", chosenRf in 0.24f..0.30f)
+        }
+
+        // 6) 보석판과 혼용판에서도 모든 안전 반지름에서 포/마 오인식 없이 100% 정확해야 함
+        val fullGem = buildStitchedFullGem()
+        val gg = Vision.detectGrid(fullGem).first!!
+        val (gRec, gRf) = Vision.recognize(fullGem, GridInfo(fullGem.width, fullGem.height, gg, 0.36f))
+        assertNotNull("fullGem with stale hint failed: ${gRec.err}", gRec.board)
+        val gBoard = gRec.board!!
+        assertEquals(PC, gBoard[2 * 9 + 1])
+        assertEquals(PC, gBoard[2 * 9 + 7])
+        assertEquals(-PC, gBoard[7 * 9 + 4])
+        assertEquals(-PC, gBoard[7 * 9 + 7])
+        assertTrue(gRf in 0.24f..0.30f)
+
+        // 7) 혼용판(루비 한 + 황금 초)에서도 위험한 0.36f 힌트를 교정해 포/마 오인식 차단
+        val redGem = frame("skin_red_gem.jpg")
+        val goldCho = frame("skin_gold_cho.jpg")
+        run {
+            val w = redGem.width
+            val padTop = 180; val padBot = 240
+            val h = padTop + redGem.height + goldCho.height + padBot
+            val px = IntArray(w * h) { 0xFF202020.toInt() }
+            for (y in 0 until redGem.height) for (x in 0 until w) px[(padTop + y) * w + x] = redGem.pixel(x, y)
+            for (y in 0 until goldCho.height) for (x in 0 until w) px[(padTop + redGem.height + y) * w + x] = goldCho.pixel(x, y)
+            val mixed = ArrayFrame(w, h, px)
+            val mg = Vision.detectGrid(mixed).first!!
+            val (mRec, mRf) = Vision.recognize(mixed, GridInfo(w, h, mg, 0.36f))
+            assertNotNull("mixed with stale hint failed: ${mRec.err}", mRec.board)
+            val mBoard = mRec.board!!
+            assertEquals(-PC, mBoard[2 * 9 + 4])
+            assertEquals(-PC, mBoard[2 * 9 + 7])
+            assertEquals(PC, mBoard[9 * 9 + 4])
+            assertTrue(mRf in 0.24f..0.30f)
+        }
+
+        // 8) 비정상 기물 수(초 포 3개) 및 궁성 밖 사(PA) 배치 국면은 반드시 인식 거부해야 함
+        fun copyCell(src: Frame, g: Grid, sr: Int, sc: Int, dr: Int, dc: Int): ArrayFrame {
+            val px = IntArray(src.width * src.height) { src.pixel(it % src.width, it / src.width) }
+            val hw = (g.dx / 2).toInt() - 1; val hh = (g.dy / 2).toInt() - 1
+            for (y in -hh..hh) for (x in -hw..hw) {
+                val sx = (g.cx(sc).toInt() + x).coerceIn(0, src.width - 1)
+                val sy = (g.cy(sr).toInt() + y).coerceIn(0, src.height - 1)
+                val dx = (g.cx(dc).toInt() + x).coerceIn(0, src.width - 1)
+                val dy = (g.cy(dr).toInt() + y).coerceIn(0, src.height - 1)
+                px[dy * src.width + dx] = src.pixel(sx, sy)
+            }
+            return ArrayFrame(src.width, src.height, px)
+        }
+        val threeCannons = copyCell(start, sg, 2, 1, 4, 4)
+        assertNull("3 cannons for one side must be rejected",
+            Vision.recognize(threeCannons, GridInfo(start.width, start.height, sg, Vision.RF)).first.board)
+        val advisorOutsidePalace = copyCell(start, sg, 0, 3, 4, 4)
+        assertNull("Advisor outside palace must be rejected",
+            Vision.recognize(advisorOutsidePalace, GridInfo(start.width, start.height, sg, Vision.RF)).first.board)
     }
 }

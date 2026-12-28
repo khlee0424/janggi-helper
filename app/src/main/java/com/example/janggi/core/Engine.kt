@@ -245,7 +245,7 @@ class Engine {
 
         val directFen = JanggiFen.toFen(position.sq, position.bottom, side)
         if (FairyStockfish.isReady()) {
-            val multiPv = max(topK + 3, if (proEntries.isNotEmpty()) 6 else 4)
+            val multiPv = if (proEntries.isNotEmpty()) max(topK, 3) else max(1, topK)
             val useHistory = anchorFen != null && uciHistory.isNotEmpty()
             val firstFen = if (useHistory) anchorFen!! else directFen
             val firstHist = if (useHistory) uciHistory else emptyList()
@@ -324,7 +324,7 @@ class Engine {
         )
 
         val bestNnueCp = nativeLines.first().scoreCp
-        val cands = ArrayList<RawCand>(nativeLines.size + 2)
+        val cands = ArrayList<RawCand>(nativeLines.size)
         val seenMoves = HashSet<Int>()
 
         for (nl in nativeLines) {
@@ -338,9 +338,11 @@ class Engine {
             if (!seenMoves.add(mv)) continue
 
             val pro = proByUci[nl.firstMoveUci]
-            // 프로 9단 기보에서 검증된 정석 수(3국 이상)이고 NNUE 기준 실수(1위 대비 45cp 이상 손실)가 아니면 정석 가산점 부여
-            val proBonus = if (pro != null && pro.games >= 3 && nl.mateIn == null && (bestNnueCp - nl.scoreCp) <= 45) {
-                minOf(38.0, kotlin.math.ln(pro.games.toDouble() + 1.0) * 8.0) + (pro.winRatePct - 50) * 0.3
+            // 장군 상황이 아니고, NNUE 검증 결과 1위 대비 30cp 이내이며 프로 기보(2국 이상 또는 승률 55%+)로 검증된 수에만 가산점
+            val proBonus = if (!inCheck && pro != null && (pro.games >= 2 || pro.winRatePct >= 55) &&
+                nl.mateIn == null && (bestNnueCp - nl.scoreCp) <= 30
+            ) {
+                minOf(32.0, kotlin.math.ln(pro.games.toDouble() + 1.0) * 7.5) + (pro.winRatePct - 50) * 0.28
             } else 0.0
             // 한수 쉼(pass)은 확실한 점수 우세 종반이 아니면 후순위 처리
             val passPenalty = if (isPass && nl.scoreCp < 150) -120.0 else 0.0
@@ -359,8 +361,8 @@ class Engine {
             )
         }
 
-        // 만약 프로 기보 최다 빈도 정석수(10국 이상)가 MultiPV 밖이면서 합법수인 경우 2순위 후보로 보완 가능
-        if (cands.size < topK) {
+        // NNUE 결과가 모두 탈락해 비었을 때만 프로 기보 합법수를 보완(미검증 가짜 점수 삽입 금지)
+        if (cands.isEmpty()) {
             for ((uci, pro) in proByUci.entries.sortedByDescending { it.value.games }) {
                 if (cands.size >= topK) break
                 if (uci in bannedUci) continue

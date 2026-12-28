@@ -197,4 +197,53 @@ class FlowTest {
         // 수정: 일시정지 중에도 프레임을 비우면 재개 시 현재 화면을 본다
         assertEquals("board-again", runPauseScenario(drainWhilePaused = true))
     }
+
+    /** start.jpg 에서 특정 기물 주변(0.36..0.52*cell)에 실제 게임과 같은 연노랑 광원 할로를 합성 */
+    private fun withGlowOn(r: Int, c: Int): Frame {
+        val g = Vision.detectGrid(board).first!!
+        val cell = minOf(g.dx, g.dy)
+        val cx = g.cx(c); val cy = g.cy(r)
+        val px = IntArray(w * h) { board.pixel(it % w, it / w) }
+        val rIn2 = (0.36f * cell) * (0.36f * cell)
+        val rOut2 = (0.52f * cell) * (0.52f * cell)
+        val x0 = (cx - 0.55f * cell).toInt().coerceAtLeast(0)
+        val x1 = (cx + 0.55f * cell).toInt().coerceAtMost(w - 1)
+        val y0 = (cy - 0.55f * cell).toInt().coerceAtLeast(0)
+        val y1 = (cy + 0.55f * cell).toInt().coerceAtMost(h - 1)
+        for (y in y0..y1) {
+            for (x in x0..x1) {
+                val dx = x - cx; val dy = y - cy
+                val d2 = dx * dx + dy * dy
+                if (d2 in rIn2..rOut2) {
+                    val p = px[y * w + x]
+                    if (Px.isTan(p)) {
+                        px[y * w + x] = 0xFFFBF0B4.toInt() // RGB(251,240,180) 광원 할로
+                    }
+                }
+            }
+        }
+        return ArrayFrame(w, h, px)
+    }
+
+    @Test fun glowTurnOnlyTriggersSearchOnMyTurn() {
+        // 1) 초기 배치(광원 없음, bottom=HAN) -> 선공 초(CHO) 차례이므로 대기(turn != HAN)
+        val a = FrameAnalyzer()
+        val rInit = settle(a, board) as FrameAnalyzer.Result.Stable
+        assertEquals(HAN, rInit.bottom)
+        assertEquals("Initial 32-piece board without glow must be CHO turn", CHO, rInit.turn)
+
+        // 2) 상대(초) 기물 (3,4)에 광원 생성 -> 내(한) 차례(HAN)가 되어 수읽기 실행 대상!
+        val choMoved = withGlowOn(3, 4)
+        val p1 = a.analyze(choMoved)
+        assertTrue("Expected Pending(boardChanged=true), got $p1", p1 is FrameAnalyzer.Result.Pending && p1.boardChanged)
+        val rMyTurn = a.analyze(choMoved) as FrameAnalyzer.Result.Stable
+        assertEquals("Glow on CHO piece must mean HAN turn", HAN, rMyTurn.turn)
+
+        // 3) 내(한) 기물 (6,4)에 광원 생성 -> 상대(초) 차례(CHO)가 되어 오버레이 제거·탐색 생략!
+        val hanMoved = withGlowOn(6, 4)
+        val p2 = a.analyze(hanMoved)
+        assertTrue("Expected Pending(boardChanged=true), got $p2", p2 is FrameAnalyzer.Result.Pending && p2.boardChanged)
+        val rOppTurn = a.analyze(hanMoved) as FrameAnalyzer.Result.Stable
+        assertEquals("Glow on HAN piece must mean CHO turn", CHO, rOppTurn.turn)
+    }
 }

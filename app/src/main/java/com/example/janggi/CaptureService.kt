@@ -529,8 +529,8 @@ class CaptureService : Service() {
                         nnueFile.outputStream().use { out -> inp.copyTo(out) }
                     }
                 }
-                val cores = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
-                FairyStockfish.init(nnueFile.absolutePath, threads = cores, hashMb = 64)
+                val cores = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
+                FairyStockfish.init(nnueFile.absolutePath, threads = cores, hashMb = 128)
             } catch (_: Throwable) {
                 // 실패 시 내장 합법수 Multi-PV 엔진 + 프로 포진 북으로 자동 폴백
             } finally {
@@ -704,24 +704,33 @@ class CaptureService : Service() {
         when (result) {
             is FrameAnalyzer.Result.NotBoard -> { notBoard(); schedule(1200) }
             is FrameAnalyzer.Result.Transient -> { lastBoardMs = System.currentTimeMillis(); schedule(550) }
-            is FrameAnalyzer.Result.Pending -> { lastBoardMs = System.currentTimeMillis(); schedule(380) }
+            is FrameAnalyzer.Result.Pending -> {
+                lastBoardMs = System.currentTimeMillis()
+                if (result.boardChanged) {
+                    // 착수 직후: 기존 추천 화살표를 즉시 지워 새 광원 판별을 방해하지 않게 함
+                    searchGen++
+                    FairyStockfish.stop()
+                    clearOverlay()
+                }
+                schedule(340)
+            }
             is FrameAnalyzer.Result.Unchanged -> { lastBoardMs = System.currentTimeMillis() }
             is FrameAnalyzer.Result.Stable -> {
                 lastBoardMs = System.currentTimeMillis()
                 val board = result.board
                 val mine = result.bottom
-                val snap = repetitionTracker.observe(board, mine, mine)
+                // 양쪽 수를 모두 반복 금지 히스토리에 반영
+                val snap = repetitionTracker.observe(board, mine, mine, result.turn)
                 val pos = Position(board, mine)
-                // 우리가 방금 장군을 불러 상대 궁이 장군 상태라면 상대 차례이므로 불법 국면 수읽기를 생략
-                if (MoveGen.isInCheck(pos, -mine)) {
+                // 상대 차례(내 말에 광원이 있거나 상대 궁 장군 또는 상대 선공)에는 수읽기를 하지 않고 오버레이 제거
+                if (result.turn != mine) {
                     searchGen++
                     FairyStockfish.stop()
-                    setStatus("장군! 상대 응수 대기 중")
+                    clearOverlay()
                     return
                 }
-                val noteParts = ArrayList<String>(3)
+                val noteParts = ArrayList<String>(2)
                 if (MoveGen.isInCheck(pos, mine)) noteParts.add("장군 방어")
-                else if (snap.inferredTurn == -mine) noteParts.add("상대 차례·미리보기")
                 if (snap.bannedUciMoves.isNotEmpty()) noteParts.add("반복수 자동제외 ${snap.bannedUciMoves.size}수")
                 recommend(board, mine, snap, noteParts.joinToString(" · "))
             }
@@ -737,18 +746,18 @@ class CaptureService : Service() {
         val gen = ++searchGen
         FairyStockfish.stop()
         setStatus(if (MoveGen.isInCheck(Position(board, side), side)) "장군 방어 수읽기 중..." else "초고수 수읽기 중...")
-        // 무한 수읽기(Hang) 방지 워치독: 6초 이상 걸리면 네이티브 탐색 강제 중단
+        // 무한 수읽기(Hang) 방지 워치독: 8초 이상 걸리면 네이티브 탐색 강제 중단
         val watchdog = Runnable {
             if (gen == searchGen) FairyStockfish.stop()
         }
-        main.postDelayed(watchdog, 6000L)
+        main.postDelayed(watchdog, 8000L)
         runEngine {
             try {
                 if (gen != searchGen || paused) return@runEngine
                 val topMoves = engine.searchTopMoves(
                     position = Position(board.copyOf(), side),
                     side = side,
-                    timeMs = 2000L,
+                    timeMs = 2500L,
                     topK = 2,
                     anchorFen = snap.anchorFen,
                     uciHistory = snap.uciHistory,

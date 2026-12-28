@@ -33,6 +33,8 @@ bool gCoreInitialized = false;
 bool gAtExitRegistered = false;
 bool gEngineReady = false;
 std::string gLoadedNnuePath;
+int gLoadedThreads = 0;
+int gLoadedHashMb = 0;
 Engine* gEngine = nullptr;
 
 struct PvLine {
@@ -73,6 +75,8 @@ void shutdownCleanly() {
         delete gEngine;
         gEngine = nullptr;
         gEngineReady = false;
+        gLoadedThreads = 0;
+        gLoadedHashMb = 0;
     }
 }
 
@@ -88,6 +92,9 @@ Java_com_example_janggi_core_FairyStockfish_nativeInit(
     std::string nnuePath = nnueChars ? nnueChars : "";
     if (nnueChars) env->ReleaseStringUTFChars(nnuePathJ, nnueChars);
 
+    int wantedThreads = std::max(1, int(threads));
+    int wantedHash = std::max(16, int(hashMb));
+
     // Stop any running search BEFORE acquiring gSearchMutex so restart never deadlocks or races.
     if (gEngine) {
         gEngine->stop();
@@ -96,9 +103,20 @@ Java_com_example_janggi_core_FairyStockfish_nativeInit(
 
     if (gEngine && gEngineReady && gLoadedNnuePath == nnuePath) {
         // Already initialized in this process (e.g. after service stop & restart):
-        // avoid tearing down/rebuilding worker threads and NNUE needlessly.
+        // avoid tearing down/rebuilding NNUE needlessly, only resize threads/hash if changed.
         gEngine->wait_for_search_finished();
         clearEngineCallbacks();
+        Options["Move Overhead"] = std::string("0");
+        if (gLoadedThreads != wantedThreads) {
+            Options["Threads"] = std::to_string(wantedThreads);
+            gEngine->resize_threads();
+            gLoadedThreads = wantedThreads;
+        }
+        if (gLoadedHashMb != wantedHash) {
+            Options["Hash"] = std::to_string(wantedHash);
+            gEngine->set_tt_size(size_t(wantedHash));
+            gLoadedHashMb = wantedHash;
+        }
         gEngine->search_clear();
         return JNI_TRUE;
     }
@@ -132,8 +150,9 @@ Java_com_example_janggi_core_FairyStockfish_nativeInit(
     clearEngineCallbacks();
 
     Options["UCI_Variant"] = std::string("janggimodern");
-    Options["Threads"] = std::to_string(std::max(1, int(threads)));
-    Options["Hash"] = std::to_string(std::max(16, int(hashMb)));
+    Options["Threads"] = std::to_string(wantedThreads);
+    Options["Hash"] = std::to_string(wantedHash);
+    Options["Move Overhead"] = std::string("0");
     Options["Use NNUE"] = std::string("true");
     if (!nnuePath.empty()) {
         Options["EvalFile"] = nnuePath;
@@ -142,6 +161,8 @@ Java_com_example_janggi_core_FairyStockfish_nativeInit(
     gEngine->resize_threads();
     gEngine->search_clear();
     gLoadedNnuePath = nnuePath;
+    gLoadedThreads = wantedThreads;
+    gLoadedHashMb = wantedHash;
     gEngineReady = true;
     return JNI_TRUE;
 }

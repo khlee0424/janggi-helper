@@ -21,6 +21,9 @@ object FairyStockfish {
     @Volatile
     private var initialized = false
 
+    private fun cpuSupportsDotProd(): Boolean =
+        runCatching { File("/proc/cpuinfo").readText().contains("asimddp") }.getOrDefault(false)
+
     fun ensureLoaded(explicitLibPath: String? = null): Boolean {
         if (loaded) return true
         synchronized(this) {
@@ -28,10 +31,21 @@ object FairyStockfish {
             try {
                 if (explicitLibPath != null && File(explicitLibPath).exists()) {
                     System.load(explicitLibPath)
+                    loaded = true
                 } else {
-                    System.loadLibrary("fairystockfish")
+                    if (cpuSupportsDotProd()) {
+                        try {
+                            System.loadLibrary("fairystockfish_dotprod")
+                            loaded = true
+                        } catch (_: Throwable) {
+                            // 미지원 기기/로딩 실패 시 범용 NEON 라이브러리로 폴백
+                        }
+                    }
+                    if (!loaded) {
+                        System.loadLibrary("fairystockfish")
+                        loaded = true
+                    }
                 }
-                loaded = true
             } catch (_: Throwable) {
                 loaded = false
             }

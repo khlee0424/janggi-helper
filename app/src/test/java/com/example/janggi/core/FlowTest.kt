@@ -1,0 +1,200 @@
+package com.example.janggi.core
+
+import org.junit.Assert.*
+import org.junit.Test
+
+/** 화면 전환 · 일시정지/재개 · 시작 시나리오 테스트 (안드로이드 없이 서비스의 판단 로직만 검증) */
+class FlowTest {
+    private fun load(name: String): Frame {
+        val io = Class.forName("javax.imageio.ImageIO")
+        val img = io.getMethod("read", java.io.InputStream::class.java).invoke(null, javaClass.getResourceAsStream("/$name"))
+        val cls = img.javaClass
+        val w = cls.getMethod("getWidth").invoke(img) as Int
+        val h = cls.getMethod("getHeight").invoke(img) as Int
+        val px = IntArray(w * h)
+        cls.getMethod("getRGB", Int::class.java, Int::class.java, Int::class.java, Int::class.java, IntArray::class.java, Int::class.java, Int::class.java)
+            .invoke(img, 0, 0, w, h, px, 0, w)
+        return ArrayFrame(w, h, px)
+    }
+
+    private val board = load("start.jpg")
+    private val w = board.width
+    private val h = board.height
+    private fun solid(c: Int) = ArrayFrame(w, h, IntArray(w * h) { c })
+    private val gray = solid(0xFF303030.toInt())
+    private val white = solid(0xFFFFFFFF.toInt())
+    private val dimmed = ArrayFrame(w, h, IntArray(w * h) {
+        val p = board.pixel(it % w, it / w)
+        val r = ((p shr 16 and 255) * 0.45f).toInt(); val g = ((p shr 8 and 255) * 0.45f).toInt(); val b = ((p and 255) * 0.45f).toInt()
+        (255 shl 24) or (r shl 16) or (g shl 8) or b
+    })
+
+    /** 서비스처럼 한 프레임을 연속 두 번(확정에 2프레임 필요) 분석 */
+    private fun settle(a: FrameAnalyzer, f: Frame): FrameAnalyzer.Result {
+        var r: FrameAnalyzer.Result = a.analyze(f)
+        repeat(2) { if (r is FrameAnalyzer.Result.Pending) r = a.analyze(f) }
+        return r
+    }
+
+    @Test fun firstBoardBecomesStableAfterTwoFrames() {
+        val a = FrameAnalyzer()
+        assertTrue(a.analyze(board) is FrameAnalyzer.Result.Pending)
+        val r = a.analyze(board)
+        assertTrue(r is FrameAnalyzer.Result.Stable)
+        assertEquals(HAN, (r as FrameAnalyzer.Result.Stable).bottom)
+        assertTrue(a.analyze(board) is FrameAnalyzer.Result.Unchanged)
+    }
+
+    @Test fun nonBoardScreensAreRejectedImmediately() {
+        val a = FrameAnalyzer()
+        for (f in listOf(gray, white, solid(0xFF1E88E5.toInt()))) {
+            assertTrue(a.analyze(f) is FrameAnalyzer.Result.NotBoard)
+        }
+    }
+
+    @Test fun switchAwayAndBackRecomputes() {
+        val a = FrameAnalyzer()
+        assertTrue(settle(a, board) is FrameAnalyzer.Result.Stable)
+        // 다른 앱으로 전환 → 장기판 아님
+        assertTrue(a.analyze(gray) is FrameAnalyzer.Result.NotBoard)
+        // 다시 장기판 → 같은 국면이라도 새로 확정(=수읽기 다시 시작)돼야 함
+        assertTrue(settle(a, board) is FrameAnalyzer.Result.Stable)
+    }
+
+    @Test fun pauseResumeOnSameBoardRecomputes() {
+        val a = FrameAnalyzer()
+        assertTrue(settle(a, board) is FrameAnalyzer.Result.Stable)
+        a.resetState() // 일시정지
+        a.resetState() // 재개
+        assertTrue(settle(a, board) is FrameAnalyzer.Result.Stable)
+    }
+
+    @Test fun pauseThenSwitchScreenThenResumeStartsAnalysis() {
+        val a = FrameAnalyzer()
+        assertTrue(settle(a, board) is FrameAnalyzer.Result.Stable)
+        a.resetState()                       // 일시정지
+        // (일시정지 중 화면이 장기판 → 다른 앱 → 다시 장기판으로 바뀜)
+        a.resetState()                       // 재개
+        assertTrue(settle(a, board) is FrameAnalyzer.Result.Stable)
+    }
+
+    @Test fun resumeWhileOnNonBoardShowsNothingThenAnalyzesWhenBoardAppears() {
+        val a = FrameAnalyzer()
+        assertTrue(settle(a, board) is FrameAnalyzer.Result.Stable)
+        a.resetState()
+        assertTrue(a.analyze(gray) is FrameAnalyzer.Result.NotBoard)   // 재개했지만 아직 다른 화면
+        assertTrue(a.analyze(gray) is FrameAnalyzer.Result.NotBoard)
+        assertTrue(settle(a, board) is FrameAnalyzer.Result.Stable)    // 장기판으로 오면 바로 분석
+    }
+
+    @Test fun startFromScratchWithSavedGridOnDifferentScreen() {
+        // 저장된 격자가 있어도 지금 화면이 장기판이 아니면 NotBoard, 장기판이면 Stable
+        val g = Vision.detectGrid(board).first!!
+        val a = FrameAnalyzer(GridInfo(w, h, g, Vision.RF))
+        assertTrue(a.analyze(white) is FrameAnalyzer.Result.NotBoard)
+        assertTrue(settle(a, board) is FrameAnalyzer.Result.Stable)
+    }
+
+    @Test fun savedGridFromOtherLayoutIsReplaced() {
+        // 이전 세션의 격자가 현재 화면과 다르면 새로 검출해서 인식
+        val bad = GridInfo(w, h, Grid(5f, 5f, 20f, 20f), Vision.RF)
+        var changed = 0
+        val a = FrameAnalyzer(bad) { changed++ }
+        assertTrue(settle(a, board) is FrameAnalyzer.Result.Stable)
+        assertTrue(changed >= 1)
+    }
+
+    @Test fun differentScaleBoardIsRegridded() {
+        val a = FrameAnalyzer()
+        assertTrue(settle(a, board) is FrameAnalyzer.Result.Stable)
+        val big = load("start_big.jpg")
+        val r = settle(a, big)
+        assertTrue("scaled board must be recognised, got $r", r is FrameAnalyzer.Result.Stable)
+    }
+
+    @Test fun dimmedPopupDoesNotKeepOldRecommendations() {
+        val a = FrameAnalyzer()
+        assertTrue(settle(a, board) is FrameAnalyzer.Result.Stable)
+        // 팝업으로 화면이 어두워지면 장기판으로 인정하지 않거나(일시 실패 후) 결국 NotBoard
+        var last: FrameAnalyzer.Result = a.analyze(dimmed)
+        var n = 0
+        while (last is FrameAnalyzer.Result.Transient && n++ < 10) last = a.analyze(dimmed)
+        assertTrue("dimmed screen should end as NotBoard, got $last", last is FrameAnalyzer.Result.NotBoard)
+        // 팝업이 닫히면 다시 분석
+        assertTrue(settle(a, board) is FrameAnalyzer.Result.Stable)
+    }
+
+    @Test fun brokenBoardIsTransientThenNotBoard() {
+        // 왕이 가려진 프레임(착수 애니메이션): 처음엔 일시 실패로 유지, 계속되면 NotBoard
+        val g = Vision.detectGrid(board).first!!
+        val px = IntArray(w * h) { board.pixel(it % w, it / w) }
+        // 한 궁 위치(1,4) 칸을 판 색으로 덮어 지움
+        val cx = g.cx(4).toInt(); val cy = g.cy(1).toInt()
+        val bg = board.pixel((g.cx(3) + g.dx * 0.5f).toInt(), (g.cy(4) + g.dy * 0.25f).toInt())
+        val hw = (g.dx * 0.45f).toInt(); val hh = (g.dy * 0.45f).toInt()
+        for (y in -hh..hh) for (x in -hw..hw) px[(cy + y) * w + cx + x] = bg
+        val broken = ArrayFrame(w, h, px)
+        val a = FrameAnalyzer()
+        assertTrue(settle(a, board) is FrameAnalyzer.Result.Stable)
+        assertTrue(a.analyze(broken) is FrameAnalyzer.Result.Transient)
+        assertTrue(a.analyze(broken) is FrameAnalyzer.Result.Transient)
+        assertTrue(a.analyze(broken) is FrameAnalyzer.Result.Transient)
+        assertTrue(a.analyze(broken) is FrameAnalyzer.Result.NotBoard)
+        assertTrue(settle(a, board) is FrameAnalyzer.Result.Stable)
+    }
+
+    // ---------- 프레임 버퍼 (ImageReader) 시뮬레이션 ----------
+
+    /** 화면 한 장(라벨 포함). close() 되면 ImageReader 버퍼가 반환된다 */
+    private class FakeImage(val inner: Frame, val label: String, val reader: FakeReader) : ClosableFrame {
+        override val width get() = inner.width
+        override val height get() = inner.height
+        override fun pixel(x: Int, y: Int) = inner.pixel(x, y)
+        var open = true
+        override fun close() { if (open) { open = false; reader.acquired-- } }
+    }
+
+    /** maxImages=3 인 ImageReader: 버퍼가 가득 차면 새 프레임은 버려지고 콜백도 오지 않음 */
+    private class FakeReader(val max: Int = 3) {
+        val queue = ArrayList<FakeImage>()
+        var acquired = 0
+        fun produce(inner: Frame, label: String, onAvailable: () -> Unit) {
+            if (queue.size + acquired >= max) return // 드롭
+            queue.add(FakeImage(inner, label, this))
+            onAvailable()
+        }
+        fun acquireLatest(): ClosableFrame? {
+            if (queue.isEmpty()) return null
+            val last = queue.last()
+            queue.clear()          // 이전 프레임은 버려 반환
+            acquired++
+            return last
+        }
+    }
+
+    private fun runPauseScenario(drainWhilePaused: Boolean): String? {
+        val rd = FakeReader()
+        val keeper = FrameKeeper { rd.acquireLatest() }
+        var paused = false
+        val onAvail = { if (paused && drainWhilePaused) keeper.drain() }
+        rd.produce(board, "board", onAvail); keeper.latest()
+        paused = true
+        // 일시정지 중 화면 전환: 다른 앱 → 다른 앱 → 장기 앱(마지막)
+        rd.produce(gray, "other1", onAvail)
+        rd.produce(white, "other2", onAvail)
+        rd.produce(board, "board-again", onAvail)
+        paused = false
+        return (keeper.latest() as? FakeImage)?.label
+    }
+
+    @Test fun withoutDrainResumeSeesStaleFrame() {
+        // 문제 재현: 일시정지 중 프레임을 비우지 않으면 재개 시 오래된 화면을 보게 된다
+        val label = runPauseScenario(drainWhilePaused = false)
+        assertNotEquals("board-again", label)
+    }
+
+    @Test fun withDrainResumeSeesCurrentScreen() {
+        // 수정: 일시정지 중에도 프레임을 비우면 재개 시 현재 화면을 본다
+        assertEquals("board-again", runPauseScenario(drainWhilePaused = true))
+    }
+}

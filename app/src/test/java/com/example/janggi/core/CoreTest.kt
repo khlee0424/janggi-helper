@@ -96,6 +96,19 @@ class CoreTest {
         assertNull(Vision.detectGrid(f).first)
     }
 
+    @Test fun boardPresentOnlyOnJanggiBoard() {
+        for (n in listOf("start.jpg", "start_mid.jpg", "start_big.jpg")) {
+            val f = frame(n)
+            val g = Vision.detectGrid(f).first!!
+            assertTrue("$n should be a board", Vision.boardPresent(f, g))
+            // 같은 격자 위치라도 화면이 다른 앱(어두운/단색)으로 바뀌면 장기판이 아님
+            val gray = ArrayFrame(f.width, f.height, IntArray(f.width * f.height) { 0xFF303030.toInt() })
+            assertFalse("$n gray screen must not be a board", Vision.boardPresent(gray, g))
+            val white = ArrayFrame(f.width, f.height, IntArray(f.width * f.height) { 0xFFFFFFFF.toInt() })
+            assertFalse(Vision.boardPresent(white, g))
+        }
+    }
+
     @Test fun proBookLoadedAndMatchesSetups() {
         assertTrue("ProBook should contain >5000 positions", ProBook.size() > 5000)
         // 초 하단 및 한 하단(180도 회전) 모두 동일하게 프로 9단 포진 북 조회 가능 검증

@@ -292,6 +292,11 @@ class CaptureService : Service() {
         const val ACTION_START = "start"
         const val ACTION_STOP = "stop"
         const val ACTION_REDETECT = "redetect"
+        const val ACTION_PAUSE = "pause"
+        const val ACTION_RESUME = "resume"
+        @Volatile var isPaused = false
+        private const val NOTI_RUN = 1
+        private const val NOTI_IDLE = 2
         private const val CH = "janggi"
         private const val NNUE_ASSET = "janggi-9991472750de.nnue"
         private const val BOOK_ASSET = "pro_book.txt"
@@ -321,39 +326,104 @@ class CaptureService : Service() {
 
     @Volatile
     private var engineInitialized = false
+    private var paused: Boolean
+        get() = isPaused
+        set(v) { isPaused = v }
+    private var restartable = false     // 종료 후 알림에 '시작' 버튼을 남길지
+    private var lastBoardMs = 0L
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
-            ACTION_START -> start(intent)
-            ACTION_REDETECT -> if (::work.isInitialized) {
+        val act = intent?.action
+        if (act == ACTION_START) { start(intent); return START_NOT_STICKY }
+        if (projection == null || !::work.isInitialized) { stopSelf(); return START_NOT_STICKY }
+        when (act) {
+            ACTION_PAUSE -> pause()
+            ACTION_RESUME -> resume()
+            ACTION_REDETECT -> {
+                if (paused) paused = false
                 FairyStockfish.stop()
+                searchGen++
                 info = null; stable = null; candidate = null; fails = 0
                 repetitionTracker.reset()
                 FairyStockfish.newGame()
-                setStatus("보드를 다시 찾는 중...")
+                clearOverlay()
+                updateNotification()
                 work.post { process() }
             }
-            ACTION_STOP -> stopSelf()
+            ACTION_STOP -> { restartable = true; stopSelf() }
         }
         return START_NOT_STICKY
     }
 
+    private fun pause() {
+        if (paused) return
+        paused = true
+        searchGen++
+        FairyStockfish.stop()
+        work.removeCallbacksAndMessages(null)
+        pending = false
+        candidate = null; stable = null; candidateCount = 0
+        clearOverlay()
+        updateNotification()
+    }
+
+    private fun resume() {
+        if (!paused) return
+        paused = false
+        fails = 0; candidate = null; stable = null; candidateCount = 0
+        updateNotification()
+        work.post { process() }
+    }
+
+    private fun updateNotification() {
+        getSystemService(NotificationManager::class.java).notify(NOTI_RUN, notification())
+    }
+
+    private fun ensureChannel() {
+        getSystemService(NotificationManager::class.java)
+            .createNotificationChannel(NotificationChannel(CH, "장기 추천", NotificationManager.IMPORTANCE_LOW))
+    }
+
+    /** 실행 중/일시정지 상태의 알림. 왼쪽 버튼 = 일시정지 ↔ 시작(재개) 토글, 오른쪽 = 종료 */
     private fun notification(): Notification {
-        val nm = getSystemService(NotificationManager::class.java)
-        nm.createNotificationChannel(NotificationChannel(CH, "장기 추천", NotificationManager.IMPORTANCE_LOW))
+        ensureChannel()
         fun pi(a: String) = PendingIntent.getService(
             this, a.hashCode(), Intent(this, CaptureService::class.java).setAction(a),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        return Notification.Builder(this, CH)
+        val title = if (paused) "장기 추천 일시정지됨" else "장기 추천 실행 중 (프로기보 + NNUE)"
+        val text = if (paused) "왼쪽 '시작'을 누르면 다시 추천합니다" else "장기판이 보일 때만 1순위 빨간색 · 2순위 주황색으로 추천합니다"
+        val b = Notification.Builder(this, CH)
             .setSmallIcon(android.R.drawable.ic_menu_view)
-            .setContentTitle("장기 추천 실행 중 (프로기보 + NNUE)")
-            .setContentText("1순위 빨간색 · 2순위 주황색으로 자동 추천합니다")
-            .addAction(Notification.Action.Builder(null, "다시 인식", pi(ACTION_REDETECT)).build())
-            .addAction(Notification.Action.Builder(null, "정지", pi(ACTION_STOP)).build())
+            .setContentTitle(title)
+            .setContentText(text)
+            .setOnlyAlertOnce(true)
+            .setOngoing(true)
+        if (paused) b.addAction(Notification.Action.Builder(null, "시작", pi(ACTION_RESUME)).build())
+        else b.addAction(Notification.Action.Builder(null, "일시정지", pi(ACTION_PAUSE)).build())
+        if (!paused) b.addAction(Notification.Action.Builder(null, "다시 인식", pi(ACTION_REDETECT)).build())
+        b.addAction(Notification.Action.Builder(null, "종료", pi(ACTION_STOP)).build())
+        return b.build()
+    }
+
+    /** 종료 후 남기는 알림: 앱을 열지 않고도 '시작'으로 다시 시작 (화면 캡처 허용창만 표시) */
+    private fun postIdleNotification() {
+        ensureChannel()
+        val pi = PendingIntent.getActivity(
+            this, 77, Intent(this, StartActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val n = Notification.Builder(this, CH)
+            .setSmallIcon(android.R.drawable.ic_menu_view)
+            .setContentTitle("장기 추천 종료됨")
+            .setContentText("왼쪽 '시작'을 누르면 앱을 열지 않고 다시 시작합니다")
+            .setContentIntent(pi)
+            .setAutoCancel(false)
+            .addAction(Notification.Action.Builder(null, "시작", pi).build())
             .build()
+        getSystemService(NotificationManager::class.java).notify(NOTI_IDLE, n)
     }
 
     private fun initSuperEngineAsync() {
@@ -378,7 +448,9 @@ class CaptureService : Service() {
     }
 
     private fun start(intent: Intent) {
-        startForeground(1, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+        paused = false; restartable = false
+        getSystemService(NotificationManager::class.java).cancel(NOTI_IDLE)
+        startForeground(NOTI_RUN, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
         thread = HandlerThread("janggi-work").also { it.start() }
         work = Handler(thread.looper)
 
@@ -389,7 +461,7 @@ class CaptureService : Service() {
         val mp = mpm.getMediaProjection(code, data)
         projection = mp
         mp.registerCallback(object : MediaProjection.Callback() {
-            override fun onStop() { main.post { stopSelf() } }
+            override fun onStop() { main.post { restartable = true; stopSelf() } }
         }, main)
 
         val b = getSystemService(WindowManager::class.java).currentWindowMetrics.bounds
@@ -401,7 +473,7 @@ class CaptureService : Service() {
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, r.surface, null, null
         )
         r.setOnImageAvailableListener({
-            if (!pending) {
+            if (!pending && !paused) {
                 pending = true
                 work.postDelayed({ pending = false; process() }, 380)
             }
@@ -413,7 +485,6 @@ class CaptureService : Service() {
         main.post {
             val v = OverlayView(this)
             v.grid = info?.grid
-            v.status = "초고수 엔진(프로기보+NNUE) 준비 중..."
             val lp = WindowManager.LayoutParams(
                 WindowManager.LayoutParams.MATCH_PARENT,
                 WindowManager.LayoutParams.MATCH_PARENT,
@@ -433,7 +504,28 @@ class CaptureService : Service() {
     }
 
     private fun setStatus(s: String) = main.post {
+        if (paused) return@post
         overlay?.apply { status = s; state = null; visibility = View.VISIBLE; invalidate() }
+    }
+
+    /** 오버레이의 모든 후보수·배너 제거 */
+    private fun clearOverlay() = main.post {
+        overlay?.apply { status = ""; state = null; invalidate() }
+    }
+
+    /** 장기판이 아닌 화면: 후보수 제거 + 진행 중 수읽기 취소 */
+    private fun notBoard() {
+        searchGen++
+        FairyStockfish.stop()
+        candidate = null; candidateCount = 0; stable = null
+        clearOverlay()
+        val now = System.currentTimeMillis()
+        if (lastBoardMs != 0L && now - lastBoardMs > 90_000L) {
+            // 오래 장기판을 떠났다면 새 대국으로 간주
+            repetitionTracker.reset()
+            FairyStockfish.newGame()
+            lastBoardMs = 0L
+        }
     }
 
     private fun latestFrame(): Frame? {
@@ -443,43 +535,37 @@ class CaptureService : Service() {
     }
 
     private fun process() {
-        if (!engineInitialized) return
+        if (paused || !engineInitialized) return
         val frame = latestFrame() ?: return
         val prefs = getSharedPreferences("cfg", Context.MODE_PRIVATE)
 
-        // 1) 보드 격자 자동 검출
+        // 1) 화면이 장기판인지 확인 (저장된 격자가 맞지 않으면 새로 검출, 없으면 후보수 전부 제거)
         var gi = info
-        if (gi == null) {
-            val (g, err) = Vision.detectGrid(frame)
-            if (g == null) {
-                if (stable == null) setStatus(err)
-                work.postDelayed({ process() }, 1800)
+        if (gi == null || !Vision.boardPresent(frame, gi.grid)) {
+            val (g, _) = Vision.detectGrid(frame)
+            if (g == null || !Vision.boardPresent(frame, g)) {
+                notBoard()
+                work.postDelayed({ process() }, 1200)
                 return
             }
-            gi = GridInfo(frame.width, frame.height, g, Vision.RF)
-            info = gi
-            prefs.edit().putString("grid", gi.serialize()).apply()
-            main.post { overlay?.grid = g }
+            if (gi == null || abs(g.x0 - gi.grid.x0) > 2f || abs(g.y0 - gi.grid.y0) > 2f || abs(g.dx - gi.grid.dx) > 1f) {
+                stable = null; candidate = null; candidateCount = 0
+                gi = GridInfo(frame.width, frame.height, g, gi?.rf ?: Vision.RF)
+                info = gi
+                prefs.edit().putString("grid", gi.serialize()).apply()
+                main.post { overlay?.grid = g }
+            }
         }
+        lastBoardMs = System.currentTimeMillis()
 
-        // 2) 기물 인식 (일시적 팝업·착수 애니메이션 중에는 기존 격자와 반복수 히스토리를 보존)
+        // 2) 기물 인식 (착수 애니메이션 중 일시 실패는 잠깐 유지, 계속 실패하면 후보수 제거)
         val (rec, rf) = Vision.recognize(frame, gi)
         val board = rec.board
         if (board == null) {
             candidate = null
             fails++
-            if (fails >= 10) {
-                // 화면 레이아웃이 실제로 바뀌었을 가능성만 확인하고, 유효한 새 격자가 잡힐 때만 교체
-                val (newGrid, _) = Vision.detectGrid(frame)
-                if (newGrid != null) {
-                    info = GridInfo(frame.width, frame.height, newGrid, Vision.RF)
-                    prefs.edit().putString("grid", info!!.serialize()).apply()
-                    main.post { overlay?.grid = newGrid }
-                }
-                fails = 0
-            }
+            if (fails >= 4) { notBoard(); info = null }
             work.postDelayed({ process() }, 600)
-            if (stable == null) setStatus(rec.err)
             return
         }
 
@@ -580,6 +666,7 @@ class CaptureService : Service() {
         projection?.stop()
         if (::thread.isInitialized) thread.quitSafely()
         engineExec.shutdownNow()
+        if (restartable) postIdleNotification()
         super.onDestroy()
     }
 }

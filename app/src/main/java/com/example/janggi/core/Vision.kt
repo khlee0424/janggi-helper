@@ -195,6 +195,24 @@ object Vision {
         return Recognition(board, bottom, total, "")
     }
 
+    /**
+     * 저장된 격자 위치가 지금 화면에서도 실제 장기판(나무색 바탕)인지 빠르게 확인.
+     * 기물·선이 없는 칸 안쪽 지점(0.5, 0.25 / 0.25, 0.5)이 대부분 나무색이어야 장기판으로 판단.
+     */
+    fun boardPresent(f: Frame, g: Grid): Boolean {
+        var tot = 0; var tan = 0
+        for (r in 0..8) for (c in 0..7) {
+            for (k in 0..1) {
+                val x = (g.cx(c) + (if (k == 0) 0.5f else 0.25f) * g.dx).toInt()
+                val y = (g.cy(r) + (if (k == 0) 0.25f else 0.5f) * g.dy).toInt()
+                if (x < 0 || y < 0 || x >= f.width || y >= f.height) return false
+                tot++
+                if (Px.isTan(f.pixel(x, y))) tan++
+            }
+        }
+        return tot > 0 && tan >= 0.6 * tot
+    }
+
     /** 반지름 비율을 바꿔 보며 가장 잘 맞는 결과를 선택. hint 가 있으면 먼저 시도 */
     fun recognize(f: Frame, info: GridInfo): Pair<Recognition, Float> {
         val cands = ArrayList<Float>()

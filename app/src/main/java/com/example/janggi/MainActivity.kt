@@ -39,8 +39,11 @@ class MainActivity : ComponentActivity() {
                 "사용법\n" +
                 "1) 오버레이 권한 허용\n" +
                 "2) 시작 → 화면 캡처 허용\n" +
-                "3) 장기 화면(초기 배치·대국 중간 모두 가능)을 켜 두면 자동 인식 후 1순위(빨강)·2순위(주황) 추천수를 표시합니다.\n" +
-                "   새 판에서 다시 잡으려면 알림의 '다시 인식'을 누르세요.\n"
+                "3) 장기 화면(초기 배치·대국 중간 모두 가능)을 켜 두면 자동 인식 후 1순위(빨강)·2순위(주황) 추천수를 표시합니다. 장기판이 아닌 화면에서는 추천 표시가 모두 사라집니다.\n\n" +
+                "알림으로 조작 (앱을 열 필요 없음)\n" +
+                "• 왼쪽 버튼: 일시정지 ↔ 시작(재개)\n" +
+                "• 다시 인식: 새 판에서 보드를 다시 잡기\n" +
+                "• 종료: 완전히 끄기 — 알림에 '시작'이 남아 앱 없이 다시 시작 가능\n"
         })
         root.addView(button("1. 오버레이 권한 설정") {
             startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
@@ -54,7 +57,11 @@ class MainActivity : ComponentActivity() {
             val mpm = getSystemService(MediaProjectionManager::class.java)
             projection.launch(mpm.createScreenCaptureIntent())
         })
-        root.addView(button("3. 정지") {
+        root.addView(button("일시정지 / 재개") {
+            val a = if (CaptureService.isPaused) CaptureService.ACTION_RESUME else CaptureService.ACTION_PAUSE
+            startService(Intent(this, CaptureService::class.java).setAction(a))
+        })
+        root.addView(button("3. 종료") {
             startService(Intent(this, CaptureService::class.java).setAction(CaptureService.ACTION_STOP))
         })
         root.addView(TextView(this).apply {

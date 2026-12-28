@@ -57,7 +57,7 @@ class FrameAnalyzer(
     fun resetAll() { resetState(); info = null }
 
     fun analyze(frame: Frame): Result {
-        var gi = info
+        var gi = info?.takeIf { it.w == frame.width && it.h == frame.height }
         if (gi == null || !Vision.boardPresent(frame, gi.grid)) {
             val (g, _) = Vision.detectGrid(frame)
             if (g == null || !Vision.boardPresent(frame, g)) {

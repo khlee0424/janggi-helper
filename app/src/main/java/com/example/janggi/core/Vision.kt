@@ -21,30 +21,87 @@ private fun grn(p: Int) = (p shr 8) and 255
 private fun blu(p: Int) = p and 255
 
 object Px {
+    fun lum(p: Int): Float = 0.299f * red(p) + 0.587f * grn(p) + 0.114f * blu(p)
+
     fun isGray(p: Int): Boolean {
         val r = red(p); val g = grn(p); val b = blu(p)
         val mx = max(r, max(g, b)); val mn = min(r, min(g, b))
         return mx - mn < 40 && mn > 135
     }
+
+    /** 나무 장기판 바탕색 (황금 팔각 기물 B<65, r-b>145 는 제외해 오인식 방지) */
     fun isTan(p: Int): Boolean {
         val r = red(p); val g = grn(p); val b = blu(p)
-        return r > 165 && g > 120 && r - b > 60 && g - b > 25 && g * 100 > r * 55
+        val rb = r - b
+        return r > 155 && g > 115 && b in 65..155 && rb in 56..144 && g - b > 25 && g * 100 > r * 55
     }
+
+    /** 황금 팔각 기물 몸체(높은 R·G, 아주 낮은 B) */
+    fun isGoldBody(p: Int): Boolean {
+        val r = red(p); val g = grn(p); val b = blu(p)
+        return r > 165 && g > 125 && b < 75 && (r - b) > 120 && (g - b) > 85
+    }
+
+    /** 녹색 기물(에메랄드 보석 초 / 황금 기물의 진녹색 글자) */
+    fun isGreen(p: Int): Boolean {
+        val r = red(p); val g = grn(p); val b = blu(p)
+        return g > r + 15 && g > b + 15 && g > 45
+    }
+
+    /** 파랑 기물(클래식 초 글자 / 파랑 보석 초) */
+    fun isBlue(p: Int): Boolean {
+        val r = red(p); val g = grn(p); val b = blu(p)
+        return b > r + 20 && b > g + 15
+    }
+
+    /** 빨강 기물(클래식 한 글자 / 루비 보석 한 / 황금 한 글자) */
+    fun isRed(p: Int): Boolean {
+        val r = red(p); val g = grn(p); val b = blu(p)
+        return r > g + 40 && r > b + 40
+    }
+
+    /** 클래식·보석(녹색/빨강/파랑)·황금 팔각 등 모든 기물 스킨 몸체 픽셀 */
+    fun isPieceBody(p: Int): Boolean =
+        isGray(p) || isGoldBody(p) || isGreen(p) || isRed(p) || isBlue(p)
+
     fun isRedInk(p: Int): Boolean {
         val r = red(p); val g = grn(p); val b = blu(p)
         return r > b + 50 && g * 100 < r * 55
     }
+
     fun isBlueInk(p: Int): Boolean {
         val r = red(p); val g = grn(p); val b = blu(p)
         return b > r + 25 && b > g + 15
     }
+
     fun isDark(p: Int): Boolean = max(red(p), max(grn(p), blu(p))) < 110
-    /** 얼굴(회색) 대비 어두운 정도 0..1 — 안티앨리어싱/해상도 변화에 둔감하도록 연속값 사용 */
+
+    /** 클래식 기물(회색 얼굴) 대비 어두운 정도 0..1 */
     fun inkness(p: Int): Float {
         if (isTan(p)) return 0f
         val m = min(red(p), min(grn(p), blu(p)))
         return ((215 - m) / 110f).coerceIn(0f, 1f)
     }
+
+    /** 보석 기물(진한 녹/빨강 몸체) 위의 흰 글자 강도 0..1 */
+    fun whiteness(p: Int): Float {
+        val r = red(p); val g = grn(p); val b = blu(p)
+        val mn = min(r, min(g, b))
+        val mx = max(r, max(g, b))
+        val sat = mx - mn
+        var v = ((mn - 120f) / 85f).coerceIn(0f, 1f)
+        if (sat > 45) {
+            v *= (1f - (sat - 45f) / 65f).coerceIn(0f, 1f)
+        }
+        return v
+    }
+
+    /** 황금 기물(밝은 노랑 몸체) 위의 어두운 글자 강도 0..1 */
+    fun goldInkness(p: Int): Float {
+        if (isTan(p)) return 0f
+        return ((170f - lum(p)) / 100f).coerceIn(0f, 1f)
+    }
+
     fun softRed(p: Int) = red(p) > grn(p) + 45 && red(p) > blu(p) + 45
     fun softBlue(p: Int) = blu(p) > red(p) + 20 && blu(p) > grn(p) + 15
     fun isInk(p: Int) = isRedInk(p) || isBlueInk(p) || isDark(p)
@@ -56,6 +113,9 @@ class Grid(val x0: Float, val y0: Float, val dx: Float, val dy: Float) {
 }
 
 const val FEAT_N = 12
+const val SKIN_CLASSIC = 0
+const val SKIN_GEM = 1
+const val SKIN_GOLD = 2
 
 fun templateKey(side: Int, type: Int) = (if (side == CHO) 0 else 1) * 8 + type
 
@@ -102,88 +162,186 @@ object Layouts {
 private class Comp(val cx: Float, val cy: Float, val w: Int, val h: Int)
 
 object Vision {
-    /** 셀 중심 주변 원형 영역에서 특징 추출. 반환: 특징벡터, 파랑/빨강 잉크 수 */
-    private fun disc(f: Frame, cx: Float, cy: Float, rad: Float, feat: FloatArray?, votes: IntArray?) {
+    const val RF = 0.28f
+    private fun radius(g: Grid, rf: Float) = rf * min(g.dx, g.dy)
+
+    /**
+     * 기물 외곽 링(0.25..0.35*cell)으로 스킨(클래식/보석/황금)을 판별하고,
+     * 스킨에 맞는 색상 기준으로 진영(초/한)을 판별한다.
+     * (오버레이 클리핑 반지름 0.40*cell 안쪽에 위치해 자기 간섭 0%)
+     */
+    fun classifySkinAndSide(f: Frame, g: Grid, r: Int, c: Int): Pair<Int, Int> {
+        val cell = min(g.dx, g.dy)
+        if (cell < 8f) return Pair(SKIN_CLASSIC, 0)
+        val cx = g.cx(c); val cy = g.cy(r)
+        val rOut = 0.35f * cell
+        val rOut2 = rOut * rOut
+        val rRingIn2 = (0.25f * cell).let { it * it }
+        val rInk2 = (0.28f * cell).let { it * it }
+        val step = max(1f, rOut / 10f)
+
+        var ringTot = 0; var ringGray = 0; var ringGold = 0
+        var ringGreen = 0; var ringRed = 0; var ringBlue = 0
+        var inkBlue = 0; var inkGreen = 0; var inkRed = 0
+
+        var y = -rOut
+        while (y <= rOut) {
+            var x = -rOut
+            while (x <= rOut) {
+                val d2 = x * x + y * y
+                if (d2 <= rOut2) {
+                    val xi = (cx + x).roundToInt(); val yi = (cy + y).roundToInt()
+                    if (xi in 0 until f.width && yi in 0 until f.height) {
+                        val p = f.pixel(xi, yi)
+                        if (!Px.isTan(p)) {
+                            val lum = Px.lum(p)
+                            if (d2 >= rRingIn2) {
+                                ringTot++
+                                when {
+                                    Px.isGoldBody(p) -> ringGold++
+                                    Px.isGray(p) -> ringGray++
+                                    Px.isGreen(p) -> ringGreen++
+                                    Px.isRed(p) -> ringRed++
+                                    Px.isBlue(p) -> ringBlue++
+                                }
+                            }
+                            if (d2 <= rInk2) {
+                                when {
+                                    Px.isBlue(p) && lum < 155f -> inkBlue++
+                                    Px.isGreen(p) && lum < 120f -> inkGreen++
+                                    Px.isRed(p) && lum < 155f -> inkRed++
+                                }
+                            }
+                        }
+                    }
+                }
+                x += step
+            }
+            y += step
+        }
+        if (ringTot < 5) return Pair(SKIN_CLASSIC, 0)
+
+        // 1) 황금 팔각 기물
+        if (ringGold >= 0.25f * ringTot && ringGold > ringGray) {
+            val choV = inkGreen + inkBlue
+            val hanV = inkRed
+            val side = if (choV + hanV < 3) 0 else if (choV > hanV) CHO else HAN
+            return Pair(SKIN_GOLD, side)
+        }
+        // 2) 보석/유리형 기물(에메랄드 녹색/파랑 초, 루비 빨강 한 + 흰 글자)
+        val ringGem = max(ringGreen, max(ringRed, ringBlue))
+        if (ringGem >= 0.42f * ringTot && ringGem > ringGray * 1.4f) {
+            val choV = ringGreen + ringBlue
+            val hanV = ringRed
+            val side = if (choV > hanV) CHO else if (hanV > choV) HAN else 0
+            return Pair(SKIN_GEM, side)
+        }
+        // 3) 클래식 회색 팔각 기물
+        val choV = inkBlue + inkGreen
+        val hanV = inkRed
+        val side = if (choV + hanV < 3) 0 else if (choV > hanV) CHO else HAN
+        return Pair(SKIN_CLASSIC, side)
+    }
+
+    /** 셀 중심 주변 원형 영역에서 스킨에 맞는 글자 특징벡터(12x12) 추출 */
+    private fun disc(f: Frame, cx: Float, cy: Float, rad: Float, skin: Int, feat: FloatArray) {
         val n = FEAT_N
         val step = 2 * rad / n
+        val rad2 = rad * rad
         for (j in 0 until n) for (i in 0 until n) {
             var cnt = 0f
             for (sj in 0..2) for (si in 0..2) {
                 val x = cx - rad + (i + (si + 0.5f) / 3f) * step
                 val y = cy - rad + (j + (sj + 0.5f) / 3f) * step
                 val dx = x - cx; val dy = y - cy
-                if (dx * dx + dy * dy > rad * rad) continue
+                if (dx * dx + dy * dy > rad2) continue
                 val xi = x.roundToInt(); val yi = y.roundToInt()
                 if (xi < 0 || yi < 0 || xi >= f.width || yi >= f.height) continue
                 val p = f.pixel(xi, yi)
-                val v = Px.inkness(p)
-                if (v > 0f) {
-                    cnt += v
-                    if (votes != null && v > 0.35f) { if (Px.softBlue(p)) votes[0]++ else if (Px.softRed(p)) votes[1]++ }
+                cnt += when (skin) {
+                    SKIN_GEM -> Px.whiteness(p)
+                    SKIN_GOLD -> Px.goldInkness(p)
+                    else -> Px.inkness(p)
                 }
             }
-            if (feat != null) feat[j * n + i] = cnt / 9f
+            feat[j * n + i] = cnt / 9f
         }
     }
 
-    const val RF = 0.28f
-    private fun radius(g: Grid, rf: Float) = rf * min(g.dx, g.dy)
-
     fun isPresent(f: Frame, g: Grid, r: Int, c: Int): Boolean {
-        val rad = 0.2f * min(g.dx, g.dy)
+        val cell = min(g.dx, g.dy)
+        if (cell < 8f) return false
+        val rad = 0.2f * cell
+        val rad2 = rad * rad
         var tan = 0; var tot = 0
         val cx = g.cx(c); val cy = g.cy(r)
+        val step = max(1f, rad / 6f)
         var y = -rad
         while (y <= rad) {
             var x = -rad
             while (x <= rad) {
-                if (x * x + y * y <= rad * rad) {
+                if (x * x + y * y <= rad2) {
                     val xi = (cx + x).roundToInt(); val yi = (cy + y).roundToInt()
                     if (xi in 0 until f.width && yi in 0 until f.height) {
                         tot++
                         if (Px.isTan(f.pixel(xi, yi))) tan++
                     }
                 }
-                x += max(1f, rad / 6)
+                x += step
             }
-            y += max(1f, rad / 6)
+            y += step
         }
         return tot > 0 && tan < 0.4f * tot
     }
 
+    /** 특징벡터와 진영(초/한) 반환 (하위 호환용) */
     fun feature(f: Frame, g: Grid, r: Int, c: Int, rf: Float = RF): Pair<FloatArray, Int> {
+        val (skin, side) = classifySkinAndSide(f, g, r, c)
         val feat = FloatArray(FEAT_N * FEAT_N)
-        val votes = IntArray(2)
-        disc(f, g.cx(c), g.cy(r), radius(g, rf), feat, votes)
-        val side = if (votes[0] + votes[1] < 6) 0 else if (votes[0] > votes[1]) CHO else HAN
+        disc(f, g.cx(c), g.cy(r), radius(g, rf), skin, feat)
         return Pair(feat, side)
     }
 
-    private fun dist(a: FloatArray, b: FloatArray): Float {
-        var s = 0f
-        for (i in a.indices) { val d = a[i] - b[i]; s += d * d }
-        return s
+    /** 정규화된 두 벡터 간 코사인 거리 (0 = 완전 일치, 2 = 정반대) */
+    private fun cosDistNorm(a: FloatArray, b: FloatArray): Float {
+        var dot = 0f
+        for (i in a.indices) dot += a[i] * b[i]
+        return 1f - dot
     }
 
-    /** 내장 템플릿 허용 거리 (제곱합) */
-    const val THR = 7f
+    /** 정규화 코사인 거리 허용 임계값 */
+    const val COS_THR = 0.48f
 
     private fun recognizeWith(f: Frame, g: Grid, rf: Float): Recognition {
-        val tpl = Builtin.templates
+        val classic = Builtin.classicNorm
+        val gem = Builtin.gemNorm
+        val gold = Builtin.goldNorm
         val board = IntArray(90)
+        val featBuf = FloatArray(FEAT_N * FEAT_N)
         var total = 0f
         for (r in 0..9) for (c in 0..8) {
             if (!isPresent(f, g, r, c)) continue
-            val (feat, side) = feature(f, g, r, c, rf)
+            val (skin, side) = classifySkinAndSide(f, g, r, c)
             if (side == 0) return Recognition(null, 0, 0f, "기물 색 판별 실패 ($r,$c)")
+            disc(f, g.cx(c), g.cy(r), radius(g, rf), skin, featBuf)
+            val normFeat = Builtin.normalize(featBuf)
+            val skinTbl = when (skin) {
+                SKIN_GEM -> gem
+                SKIN_GOLD -> gold
+                else -> null
+            }
             var bestT = 0; var bestD = Float.MAX_VALUE; var secondD = Float.MAX_VALUE
             for (t in 1..7) {
-                val tm = tpl[templateKey(side, t)] ?: continue
-                val d = dist(feat, tm)
+                val key = templateKey(side, t)
+                val tmClassic = classic[key]
+                val tmSkin = skinTbl?.get(key)
+                var d = Float.MAX_VALUE
+                if (tmClassic != null) d = min(d, cosDistNorm(normFeat, tmClassic))
+                if (tmSkin != null) d = min(d, cosDistNorm(normFeat, tmSkin))
                 if (d < bestD) { secondD = bestD; bestD = d; bestT = t }
                 else if (d < secondD) { secondD = d }
             }
-            val accepted = bestT != 0 && (bestD <= THR || (bestD <= 10.5f && secondD - bestD >= 2.2f))
+            val accepted = bestT != 0 && (bestD <= COS_THR || (bestD <= 0.58f && secondD - bestD >= 0.08f))
             if (!accepted) return Recognition(null, 0, 0f, "기물 인식 실패 ($r,$c)")
             board[r * 9 + c] = bestT * side
             total += bestD
@@ -202,6 +360,7 @@ object Vision {
      * 기물·선이 없는 칸 안쪽 지점(0.5, 0.25 / 0.25, 0.5)이 대부분 나무색이어야 장기판으로 판단.
      */
     fun boardPresent(f: Frame, g: Grid): Boolean {
+        if (g.dx < 8f || g.dy < 8f) return false
         var tot = 0; var tan = 0
         for (r in 0..8) for (c in 0..7) {
             for (k in 0..1) {
@@ -259,8 +418,9 @@ object Vision {
         val st = max(1, (rx1 - rx0) / 180)
         val mw = (rx1 - rx0) / st
         val mh = (ry1 - ry0) / st
+        if (mw <= 0 || mh <= 0) return emptyList()
         val mask = BooleanArray(mw * mh)
-        for (y in 0 until mh) for (x in 0 until mw) mask[y * mw + x] = Px.isGray(f.pixel(rx0 + x * st, ry0 + y * st))
+        for (y in 0 until mh) for (x in 0 until mw) mask[y * mw + x] = Px.isPieceBody(f.pixel(rx0 + x * st, ry0 + y * st))
         val seen = BooleanArray(mw * mh)
         val out = ArrayList<Comp>()
         val stack = IntArray(mw * mh)
@@ -286,6 +446,7 @@ object Vision {
     }
 
     private fun boardRect(f: Frame): IntArray? {
+        if (f.width < 100 || f.height < 100) return null
         val sx = max(1, f.width / 200); val sy = max(1, f.height / 400)
         val rows = BooleanArray(f.height / sy)
         for (j in rows.indices) {
@@ -313,13 +474,15 @@ object Vision {
         return m
     }
 
-    /** 어두운 선 프로파일에 n개의 등간격 선을 맞춘다. 반환 [시작, 간격] */
+    /** 어두운 선 프로파일에 n개의 등간격 선을 2단계(거친 탐색→정밀 탐색)로 맞춘다. 반환 [시작, 간격] */
     private fun fitLines(profile: IntArray, lo: Int, hi: Int, n: Int): FloatArray? {
         val len = (hi - lo).toFloat()
-        if (len < 50) return null
+        if (len < 50f) return null
         val dMax = len / (n - 1)
         val dMin = len / (n - 1 + 2.4f)
+        val coarse = max(0.25f, len / 1000f)
         var best = -1; var bs = 0f; var bd = 0f
+
         var d = dMin
         while (d <= dMax) {
             var x0 = lo.toFloat()
@@ -328,14 +491,35 @@ object Vision {
                 var sc = 0
                 for (k in 0 until n) sc += max3(profile, (x0 + k * d).roundToInt())
                 if (sc > best) { best = sc; bs = x0; bd = d }
-                x0 += 0.25f
+                x0 += coarse
             }
-            d += 0.25f
+            d += coarse
         }
-        return if (best <= 0) null else floatArrayOf(bs, bd)
+        if (best <= 0) return null
+
+        // 거친 단계가 0.25보다 크면 최적 주변을 0.25px 단위로 정밀 보정
+        if (coarse > 0.25f) {
+            val dLo = max(dMin, bd - coarse * 2f)
+            val dHi = min(dMax, bd + coarse * 2f)
+            val sLo = max(lo.toFloat(), bs - coarse * 2f)
+            val sHiBase = bs + coarse * 2f
+            var df = dLo
+            while (df <= dHi) {
+                val xEnd = min(sHiBase, hi - (n - 1) * df)
+                var x0 = sLo
+                while (x0 <= xEnd) {
+                    var sc = 0
+                    for (k in 0 until n) sc += max3(profile, (x0 + k * df).roundToInt())
+                    if (sc > best) { best = sc; bs = x0; bd = df }
+                    x0 += 0.25f
+                }
+                df += 0.25f
+            }
+        }
+        return floatArrayOf(bs, bd)
     }
 
-    /** 화면에서 보드 격자를 자동 검출 (게임 진행 중이어도 가능: 판의 선을 이용) */
+    /** 화면에서 보드 격자를 자동 검출 (게임 진행 중·모든 기물 스킨에서 동작) */
     fun detectGrid(f: Frame): Pair<Grid?, String> {
         val rect = boardRect(f) ?: return Pair(null, "장기 보드를 찾지 못했습니다")
         val (rx0, ry0, rx1, ry1) = rect
@@ -351,7 +535,7 @@ object Vision {
         val bw = rx1 - rx0
         val comps = findComponents(f, rx0, ry0, rx1, ry1).filter {
             it.w >= bw / 22 && it.w <= bw / 7 && it.h >= bw / 22 && it.h <= bw / 7 &&
-                abs(it.w - it.h) <= 0.3f * max(it.w, it.h)
+                abs(it.w - it.h) <= 0.35f * max(it.w, it.h)
         }
         if (comps.size < 2) return Pair(null, "기물을 찾지 못했습니다")
         var ok = 0
@@ -400,5 +584,3 @@ object Turn {
         return -mover
     }
 }
-
-

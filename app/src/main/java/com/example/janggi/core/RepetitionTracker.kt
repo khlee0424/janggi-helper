@@ -122,6 +122,13 @@ class RepetitionTracker {
                     boardSnapshots.add(cur.copyOf())
                 }
                 lastBoard = now.copyOf()
+                // 초장기전 메모리/히스토리 재실행 상한 보호
+                if (uciMoves.size > 240) {
+                    anchorBoard = now.copyOf()
+                    anchorTurn = nextTurn
+                    uciMoves.clear()
+                    while (boardSnapshots.size > 160) boardSnapshots.removeAt(0)
+                }
                 return buildSnapshot(now, bottom, targetSide, nextTurn)
             }
         }

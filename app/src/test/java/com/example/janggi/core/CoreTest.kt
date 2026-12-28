@@ -315,4 +315,111 @@ class CoreTest {
             assertFalse(MoveGen.isInCheck(next, HAN))
         }
     }
+
+    @Test fun recognizeGemAndGoldAndMixedSkinFullBoards() {
+        val greenGem = frame("skin_green_gem.jpg") // 1024x419 (rows 0..3, CHO)
+        val redGem = frame("skin_red_gem.jpg")     // 1024x510 (rows 0..4, HAN)
+        val goldCho = frame("skin_gold_cho.jpg")   // 1024x508 (rows 0..4, CHO)
+
+        // 1) 상단 에메랄드 보석 초(4행) + 빈 1행 + 하단 루비 보석 한(5행) = 10x9 전체 보석 장기판!
+        run {
+            val w = greenGem.width
+            val padTop = 180; val padBot = 240
+            val gapH = 90
+            val h = padTop + greenGem.height + gapH + redGem.height + padBot
+            val px = IntArray(w * h) { 0xFF202020.toInt() }
+            for (y in 0 until greenGem.height) for (x in 0 until w) px[(padTop + y) * w + x] = greenGem.pixel(x, y)
+            // 빈 4행 채우기: greenGem의 y=412(기물 없는 순수 나무결+세로선 구간) 반복 + 중앙에 가로선 1줄
+            for (y in 0 until gapH) {
+                val isHLine = (y == 37 || y == 38)
+                for (x in 0 until w) {
+                    px[(padTop + greenGem.height + y) * w + x] =
+                        if (isHLine && x in 53..(w - 54)) 0xFF2B2214.toInt() else greenGem.pixel(x, 412)
+                }
+            }
+            for (y in 0 until redGem.height) for (x in 0 until w) px[(padTop + greenGem.height + gapH + y) * w + x] = redGem.pixel(x, y)
+            val fullGem = ArrayFrame(w, h, px)
+            val (g, err) = Vision.detectGrid(fullGem)
+            assertNotNull("Gem full board detectGrid failed: $err", g)
+            assertTrue("boardPresent must be true on gem board", Vision.boardPresent(fullGem, g!!))
+            val (rec, rf) = Vision.recognize(fullGem, GridInfo(w, h, g, Vision.RF))
+            assertNotNull("Gem full board recognize failed: ${rec.err}", rec.board)
+            assertEquals("Bottom side must be HAN", HAN, rec.bottom)
+            // 기대 기물 검증: 초(상단 0..3행) 16개 + 한(하단 5..9행) 16개 = 32개
+            val b = rec.board!!
+            assertEquals(PR, b[0 * 9 + 0]); assertEquals(PH, b[0 * 9 + 1]); assertEquals(PE, b[0 * 9 + 2])
+            assertEquals(PA, b[0 * 9 + 3]); assertEquals(PK, b[1 * 9 + 4]); assertEquals(PC, b[2 * 9 + 1])
+            assertEquals(PP, b[3 * 9 + 7])
+            assertEquals(-PE, b[5 * 9 + 2]); assertEquals(-PK, b[6 * 9 + 4]); assertEquals(-PR, b[7 * 9 + 0])
+            assertEquals(-PP, b[9 * 9 + 7])
+            println("GEM full board recognized 100%! rf=$rf dist=${rec.totalDist}")
+
+            // 인식된 보석 기물 보드로 실제 수읽기까지 정상 동작 확인
+            val moves = Engine().searchTopMoves(Position(b, rec.bottom), rec.bottom, timeMs = 400, topK = 2)
+            assertTrue("Engine must recommend moves on gem board", moves.isNotEmpty())
+        }
+
+        // 2) 상단 루비 보석 한(5행) + 하단 황금 팔각 초(5행) = 서로 다른 스킨 혼용 전체 장기판!
+        run {
+            val w = redGem.width
+            val padTop = 180; val padBot = 240
+            val h = padTop + redGem.height + goldCho.height + padBot
+            val px = IntArray(w * h) { 0xFF202020.toInt() }
+            for (y in 0 until redGem.height) for (x in 0 until w) px[(padTop + y) * w + x] = redGem.pixel(x, y)
+            for (y in 0 until goldCho.height) for (x in 0 until w) px[(padTop + redGem.height + y) * w + x] = goldCho.pixel(x, y)
+            val mixed = ArrayFrame(w, h, px)
+            val (g, err) = Vision.detectGrid(mixed)
+            assertNotNull("Gold+Gem mixed board detectGrid failed: $err", g)
+            assertTrue("boardPresent must be true on gold+gem board", Vision.boardPresent(mixed, g!!))
+            val (rec, rf) = Vision.recognize(mixed, GridInfo(w, h, g, Vision.RF))
+            assertNotNull("Gold+Gem mixed board recognize failed: ${rec.err}", rec.board)
+            assertEquals("Bottom side must be CHO (gold)", CHO, rec.bottom)
+            val b = rec.board!!
+            // 상단(0..4행) 루비 보석 한 검증
+            assertEquals(-PK, b[1 * 9 + 4]); assertEquals(-PR, b[2 * 9 + 0]); assertEquals(-PC, b[2 * 9 + 4])
+            // 하단(5..9행) 황금 팔각 초 검증
+            assertEquals(PP, b[5 * 9 + 3]); assertEquals(PR, b[5 * 9 + 5]); assertEquals(PE, b[6 * 9 + 5])
+            assertEquals(PH, b[7 * 9 + 5]); assertEquals(PA, b[8 * 9 + 4]); assertEquals(PK, b[9 * 9 + 3])
+            assertEquals(PC, b[9 * 9 + 4])
+            println("GOLD+GEM mixed full board recognized 100%! rf=$rf dist=${rec.totalDist}")
+
+            val moves = Engine().searchTopMoves(Position(b, rec.bottom), rec.bottom, timeMs = 400, topK = 2)
+            assertTrue("Engine must recommend moves on gold+gem mixed board", moves.isNotEmpty())
+        }
+    }
+
+    @Test fun antiInfiniteBugGuards() {
+        // 1) 비정상 격자(dx=0, dy=0)가 들어와도 무한루프 없이 즉시 false 반환
+        val f = frame("start.jpg")
+        val badGrid = Grid(0f, 0f, 0f, 0f)
+        assertFalse(Vision.boardPresent(f, badGrid))
+        assertFalse(Vision.isPresent(f, badGrid, 0, 0))
+        assertEquals(0, Vision.classifySkinAndSide(f, badGrid, 0, 0).second)
+
+        // 2) 프레임 해상도가 바뀌어도 FrameAnalyzer 가 즉시 재검출
+        val a = FrameAnalyzer()
+        val small = frame("start.jpg")
+        val big = frame("start_big.jpg")
+        assertTrue(a.analyze(small) is FrameAnalyzer.Result.Pending)
+        assertTrue(a.analyze(small) is FrameAnalyzer.Result.Stable)
+        assertTrue(a.analyze(big) is FrameAnalyzer.Result.Pending)
+        assertTrue(a.analyze(big) is FrameAnalyzer.Result.Stable)
+
+        // 3) 초장기전(300수 비포획 반복)에서도 RepetitionTracker 가 메모리/히스토리 상한을 유지하며 정상 동작
+        val tracker = RepetitionTracker()
+        val b = IntArray(90)
+        b[8 * 9 + 4] = -PK; b[1 * 9 + 4] = PK
+        b[9 * 9 + 0] = -PR; b[0 * 9 + 8] = PR
+        tracker.observe(b, HAN, HAN)
+        var hr = 9; var hc = 0; var cr = 0; var cc = 8
+        for (i in 0 until 150) {
+            val nhc = if (hc == 0) 1 else 0
+            b[hr * 9 + nhc] = b[hr * 9 + hc]; b[hr * 9 + hc] = 0; hc = nhc
+            tracker.observe(b, HAN, HAN)
+            val ncc = if (cc == 8) 7 else 8
+            b[cr * 9 + ncc] = b[cr * 9 + cc]; b[cr * 9 + cc] = 0; cc = ncc
+            val snap = tracker.observe(b, HAN, HAN)
+            assertTrue("uciHistory must stay bounded", snap.uciHistory.size <= 242)
+        }
+    }
 }

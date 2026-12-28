@@ -118,9 +118,9 @@ private class OverlayView(ctx: Context) : View(ctx) {
 
         if (g != null && st != null && st.moves.isNotEmpty()) {
             val cell = min(g.dx, g.dy)
-            // 모든 교차점 중심(반지름 0.37*cell)을 클리핑 제외해 MediaProjection 재캡처 시 자기 간섭을 0%로 차단
+            // 모든 교차점 중심(반지름 0.40*cell)을 클리핑 제외해 MediaProjection 재캡처 시 기물·스킨 판별 자기 간섭을 0%로 차단
             keepClearPath.reset()
-            val safeRad = 0.37f * cell
+            val safeRad = 0.40f * cell
             for (r in 0..9) {
                 for (c in 0..8) {
                     keepClearPath.addCircle(g.cx(c), g.cy(r), safeRad, Path.Direction.CW)
@@ -167,7 +167,7 @@ private class OverlayView(ctx: Context) : View(ctx) {
         val tx = g.cx(mv.to % 9)
         val ty = g.cy(mv.to / 9)
 
-        val baseRad = 0.455f * cell
+        val baseRad = 0.465f * cell
         val fromRad = if (sameFrom && mv.rank == 2) baseRad * 1.13f else baseRad
         val toRad = if (sameTo && mv.rank == 2) baseRad * 1.13f else baseRad
         val strokeW = (if (mv.rank == 1) 0.105f else 0.088f) * cell
@@ -333,17 +333,36 @@ class CaptureService : Service() {
     private var sessionId = 0
     @Volatile
     private var searchGen = 0
+    @Volatile
     private var tickAt = Long.MAX_VALUE
-    private val tick = Runnable { tickAt = Long.MAX_VALUE; process() }
+    private val tick = Runnable {
+        tickAt = Long.MAX_VALUE
+        try {
+            process()
+        } catch (_: Throwable) {
+            if (!paused) schedule(1000)
+        }
+    }
 
-    /** work 스레드 전용: 다음 처리 예약(이미 더 이른 예약이 있으면 유지, 중복 루프 방지) */
+    /** work 스레드 전용: 다음 처리 예약(과거 시각 tickAt 무시, 중복 루프 방지) */
     private fun schedule(delayMs: Long) {
         val h = work ?: return
-        val at = SystemClock.uptimeMillis() + delayMs
-        if (tickAt <= at) return
+        val now = SystemClock.uptimeMillis()
+        val at = now + delayMs
+        val cur = tickAt
+        if (cur in now..at) return
         h.removeCallbacks(tick)
         tickAt = at
         h.postDelayed(tick, delayMs)
+    }
+
+    /** 종료된 Executor 에 대한 RejectedExecutionException 방지 */
+    private fun runEngine(block: () -> Unit) {
+        if (engineExec.isShutdown) return
+        try {
+            engineExec.execute(block)
+        } catch (_: Throwable) {
+        }
     }
 
     @Volatile
@@ -368,7 +387,7 @@ class CaptureService : Service() {
                 searchGen++
                 FairyStockfish.stop()
                 repetitionTracker.reset()
-                engineExec.execute { runCatching { FairyStockfish.newGame() } }
+                runEngine { runCatching { FairyStockfish.newGame() } }
                 clearOverlay()
                 updateNotification()
                 work?.post {
@@ -501,7 +520,7 @@ class CaptureService : Service() {
     }
 
     private fun initSuperEngineAsync(mySession: Int) {
-        engineExec.execute {
+        runEngine {
             try {
                 ProBook.ensureLoaded { assets.open(BOOK_ASSET) }
                 val nnueFile = File(filesDir, NNUE_ASSET)
@@ -574,13 +593,15 @@ class CaptureService : Service() {
 
         val code = intent.getIntExtra("code", 0)
         @Suppress("DEPRECATION")
-        val data = intent.getParcelableExtra<Intent>("data") ?: return stopSelf()
+        val data = intent.getParcelableExtra<Intent>("data")
+        if (data == null) { restartable = true; return stopSelf() }
         val mpm = getSystemService(MediaProjectionManager::class.java)
         val mp = try {
             mpm.getMediaProjection(code, data)
         } catch (_: Throwable) {
             null
-        } ?: return stopSelf()
+        }
+        if (mp == null) { restartable = true; return stopSelf() }
         projection = mp
 
         val cb = object : MediaProjection.Callback() {
@@ -611,6 +632,7 @@ class CaptureService : Service() {
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, r.surface, null, null
             )
         } catch (_: Throwable) {
+            restartable = true
             return stopSelf()
         }
 
@@ -658,7 +680,7 @@ class CaptureService : Service() {
         if (lastBoardMs != 0L && now - lastBoardMs > 90_000L) {
             // 오래 장기판을 떠났다면 새 대국으로 간주
             repetitionTracker.reset()
-            engineExec.execute { runCatching { FairyStockfish.newGame() } }
+            runEngine { runCatching { FairyStockfish.newGame() } }
             lastBoardMs = 0L
         }
     }
@@ -715,9 +737,14 @@ class CaptureService : Service() {
         val gen = ++searchGen
         FairyStockfish.stop()
         setStatus(if (MoveGen.isInCheck(Position(board, side), side)) "장군 방어 수읽기 중..." else "초고수 수읽기 중...")
-        engineExec.execute {
+        // 무한 수읽기(Hang) 방지 워치독: 6초 이상 걸리면 네이티브 탐색 강제 중단
+        val watchdog = Runnable {
+            if (gen == searchGen) FairyStockfish.stop()
+        }
+        main.postDelayed(watchdog, 6000L)
+        runEngine {
             try {
-                if (gen != searchGen || paused) return@execute
+                if (gen != searchGen || paused) return@runEngine
                 val topMoves = engine.searchTopMoves(
                     position = Position(board.copyOf(), side),
                     side = side,
@@ -727,11 +754,11 @@ class CaptureService : Service() {
                     uciHistory = snap.uciHistory,
                     bannedUciMoves = snap.bannedUciMoves
                 )
-                if (gen != searchGen || paused) return@execute
+                if (gen != searchGen || paused) return@runEngine
                 if (topMoves.isEmpty()) {
                     val inCheck = MoveGen.isInCheck(Position(board, side), side)
                     setStatus(if (inCheck) "외통 (장군을 피할 수 없습니다)" else "둘 수 있는 합법수가 없습니다")
-                    return@execute
+                    return@runEngine
                 }
 
                 val visuals = topMoves.map { cand ->
@@ -769,6 +796,8 @@ class CaptureService : Service() {
                 if (gen == searchGen && !paused) {
                     work?.post { analyzer.resetState(); schedule(500) }
                 }
+            } finally {
+                main.removeCallbacks(watchdog)
             }
         }
     }

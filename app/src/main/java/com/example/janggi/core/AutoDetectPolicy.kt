@@ -70,8 +70,20 @@ object GamePackageDetector {
         return pkg in NEVER_GAME_EXACT
     }
 
+    private val TRANSIENT_PACKAGES = setOf(
+        "android",
+        "com.android.systemui",
+        "com.android.permissioncontroller",
+        "com.google.android.permissioncontroller",
+        "com.samsung.android.permissioncontroller",
+        "com.samsung.android.app.smartcapture",
+        "com.samsung.android.game.gametools",
+        "com.samsung.android.game.gos",
+        "com.samsung.android.app.cocktailbarservice"
+    )
+
     /**
-     * 오버레이 뷰 갱신, 투명 StartActivity, 키보드(IME), 볼륨·상단 알림 등 일시적 이벤트가
+     * 오버레이 뷰 갱신, 투명 StartActivity, 키보드(IME), 볼륨·권한·상단 알림·삼성 게임부스터 등 일시적 이벤트가
      * 현재 실행 중인 게임을 떠난 것으로 오판되지 않도록 필터링한다.
      */
     fun isTransientOverlayEvent(
@@ -83,7 +95,7 @@ object GamePackageDetector {
         if (pkg in imePackages || pkg.contains("inputmethod", ignoreCase = true) || pkg == "com.samsung.android.honeyboard") {
             return true
         }
-        if (pkg == "com.android.systemui") return true
+        if (pkg in TRANSIENT_PACKAGES) return true
         if (pkg == selfPackage) {
             return className !in SELF_UI_CLASSES
         }

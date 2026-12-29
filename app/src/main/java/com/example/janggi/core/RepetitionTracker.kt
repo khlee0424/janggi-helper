@@ -108,6 +108,7 @@ class RepetitionTracker {
                     anchorTurn = nextTurn
                     uciMoves.clear()
                     lastBoard = now.copyOf()
+                    trimHistory()
                     return buildSnapshot(now, bottom, targetSide, nextTurn)
                 }
 
@@ -128,10 +129,19 @@ class RepetitionTracker {
                     anchorBoard = now.copyOf()
                     anchorTurn = nextTurn
                     uciMoves.clear()
-                    while (boardSnapshots.size > 160) boardSnapshots.removeAt(0)
                 }
+                trimHistory()
                 return buildSnapshot(now, bottom, targetSide, nextTurn)
             }
+        }
+    }
+
+    private fun trimHistory() {
+        if (boardSnapshots.size > 160) {
+            boardSnapshots.subList(0, boardSnapshots.size - 160).clear()
+        }
+        if (moveCounts.size > 512) {
+            moveCounts.clear()
         }
     }
 

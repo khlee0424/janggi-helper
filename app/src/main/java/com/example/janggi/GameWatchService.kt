@@ -50,8 +50,10 @@ class GameWatchService : Service() {
 
         private const val CH_WATCH = "janggi_watch"
         private const val NOTI_WATCH = 21
-        private const val POLL_ACTIVE_MS = 1000L
+        private const val POLL_IDLE_MS = 1500L
+        private const val POLL_ACTIVE_CAP_MS = 2200L
         private const val POLL_NO_PERM_MS = 3000L
+        private const val AUTO_LAUNCH_COOLDOWN_MS = 45_000L
 
         @Volatile var isRunning = false
         @Volatile private var instance: GameWatchService? = null
@@ -81,7 +83,10 @@ class GameWatchService : Service() {
     private var wm: WindowManager? = null
     private var pillView: View? = null
 
-    @Volatile private var lastEventTs = 0L
+    @Volatile private var lastQueryWallMs = 0L
+    @Volatile private var lastProcessedEventTs = 0L
+    @Volatile private var lastAutoLaunchElapsedMs = 0L
+    @Volatile private var canceledForPkg: String? = null
     @Volatile private var promptedForCurrentVisit = false
     @Volatile private var lastNotiText = ""
     @Volatile private var screenInteractive = true
@@ -92,7 +97,7 @@ class GameWatchService : Service() {
         try {
             pollOnce()
         } catch (_: Throwable) {
-            schedulePoll(2000L)
+            schedulePoll(2500L)
         }
     }
 
@@ -113,7 +118,7 @@ class GameWatchService : Service() {
                     if (interactive) {
                         screenInteractive = true
                         synchronized(trackerLock) { tracker.onScreenInteractive(true) }
-                        schedulePoll(250L)
+                        schedulePoll(300L)
                     }
                 }
             }
@@ -126,7 +131,7 @@ class GameWatchService : Service() {
         super.onCreate()
         instance = this
         wm = getSystemService(WindowManager::class.java)
-        val ht = HandlerThread("janggi-watch").also { it.start() }
+        val ht = HandlerThread("janggi-watch", android.os.Process.THREAD_PRIORITY_BACKGROUND).also { it.start() }
         watchThread = ht
         watchHandler = Handler(ht.looper)
 
@@ -230,14 +235,25 @@ class GameWatchService : Service() {
         }
 
         val now = System.currentTimeMillis()
-        val fromTs = if (lastEventTs == 0L) (now - 600_000L).coerceAtLeast(0L) else (lastEventTs - 250L).coerceAtLeast(0L)
+        // 매 폴링마다 lastQueryWallMs 를 전진시켜 이벤트 없는 구간에서 Binder 스캔 창이 무한 확장되는 문제를 차단
+        val fromTs = if (lastQueryWallMs == 0L) {
+            (now - 120_000L).coerceAtLeast(0L)
+        } else {
+            (now - 3_000L).coerceAtLeast(lastQueryWallMs - 500L)
+        }
+        lastQueryWallMs = now
+
         val usageEvents = runCatching { usm.queryEvents(fromTs, now) }.getOrNull()
         val records = ArrayList<UsageEventRecord>()
-        var maxTs = lastEventTs
+        var maxTs = lastProcessedEventTs
+        if (labelCache.size > 256) labelCache.clear()
         if (usageEvents != null) {
             val ev = UsageEvents.Event()
-            while (usageEvents.hasNextEvent()) {
+            var count = 0
+            while (usageEvents.hasNextEvent() && count++ < 400) {
                 usageEvents.getNextEvent(ev)
+                val ts = ev.timeStamp
+                if (ts <= lastProcessedEventTs) continue
                 val type = ev.eventType
                 if (type == USAGE_EVENT_RESUMED || type == USAGE_EVENT_STOPPED) {
                     val pkg = ev.packageName ?: continue
@@ -245,14 +261,16 @@ class GameWatchService : Service() {
                     synchronized(trackerLock) {
                         tracker.registerRuntimeLabel(pkg, label)
                     }
-                    records.add(UsageEventRecord(pkg, ev.className, type, ev.timeStamp))
+                    records.add(UsageEventRecord(pkg, ev.className, type, ts))
                 }
-                if (ev.timeStamp > maxTs && ev.timeStamp <= now + 5_000L) {
-                    maxTs = ev.timeStamp
+                if (ts > maxTs && ts <= now + 5_000L) {
+                    maxTs = ts
                 }
             }
         }
-        lastEventTs = if (maxTs > 0L) maxTs else now
+        if (maxTs > lastProcessedEventTs) {
+            lastProcessedEventTs = maxTs
+        }
 
         val mode: MonitorMode
         val curPkg: String?
@@ -260,7 +278,12 @@ class GameWatchService : Service() {
             mode = if (records.isNotEmpty()) tracker.processUsageEvents(records) else tracker.currentMode()
             curPkg = tracker.currentAppPkg
         }
+        if (curPkg != null && canceledForPkg != null && curPkg != canceledForPkg) {
+            canceledForPkg = null
+            promptedForCurrentVisit = false
+        }
 
+        var nextDelayMs = POLL_IDLE_MS
         when (mode) {
             MonitorMode.ACTIVE_GAME -> {
                 val gameName = curPkg?.let { labelCache[it]?.ifBlank { it } } ?: "장기 게임"
@@ -268,10 +291,15 @@ class GameWatchService : Service() {
                     hidePromptPill()
                     CaptureService.setAutoStandby(false)
                     updateNotificationIfChanged("인식 활성 중: $gameName")
+                    nextDelayMs = POLL_ACTIVE_CAP_MS
                 } else {
                     updateNotificationIfChanged("게임 감지됨: $gameName (화면 인식 시작 대기)")
-                    if (!promptedForCurrentVisit && Settings.canDrawOverlays(this)) {
+                    val elapsed = android.os.SystemClock.elapsedRealtime()
+                    val cooldownOk = lastAutoLaunchElapsedMs == 0L || (elapsed - lastAutoLaunchElapsedMs >= AUTO_LAUNCH_COOLDOWN_MS)
+                    val notCanceled = (curPkg == null || curPkg != canceledForPkg)
+                    if (!promptedForCurrentVisit && notCanceled && cooldownOk && Settings.canDrawOverlays(this)) {
                         promptedForCurrentVisit = true
+                        lastAutoLaunchElapsedMs = elapsed
                         showPromptPill(gameName)
                         scheduleAutoLaunchStartActivity()
                     }
@@ -298,7 +326,7 @@ class GameWatchService : Service() {
             }
         }
 
-        schedulePoll(POLL_ACTIVE_MS)
+        schedulePoll(nextDelayMs)
     }
 
     private fun scheduleAutoLaunchStartActivity() {
@@ -314,12 +342,12 @@ class GameWatchService : Service() {
                 }
             }
             autoLaunchRunnable = r
-            // 보이는 TYPE_APPLICATION_OVERLAY 배너가 붙은 직후(140ms) 호출해 Android 15+ 백그라운드 실행 허용 조건 충족
             main.postDelayed(r, 140L)
         }
     }
 
     private fun handleCaptureStarted() {
+        canceledForPkg = null
         hidePromptPill()
         val mode = synchronized(trackerLock) { tracker.currentMode() }
         CaptureService.setAutoStandby(mode == MonitorMode.INACTIVE)
@@ -328,7 +356,7 @@ class GameWatchService : Service() {
 
     private fun handlePromptCanceled() {
         promptedForCurrentVisit = true
-        // 취소 후에는 자동 재실행을 막되, 사용자가 원할 때 직접 누를 수 있도록 배너는 닫는다.
+        canceledForPkg = synchronized(trackerLock) { tracker.currentAppPkg }
         hidePromptPill()
     }
 

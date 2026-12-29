@@ -51,11 +51,25 @@ class FrameAnalyzer(
         private set
     var stableTurn: Int = 0
         private set
+    private var lockedTurnBoard: IntArray? = null
+    private var lockedTurn: Int = 0
+
+    /** 오버레이가 그려진 동일 국면에서는 자체 렌더링 픽셀 간섭으로 차례가 뒤집히지 않도록 고정 */
+    fun lockTurnForBoard(board: IntArray, turn: Int) {
+        lockedTurnBoard = board.copyOf()
+        lockedTurn = turn
+    }
+
+    fun clearTurnLock() {
+        lockedTurnBoard = null
+        lockedTurn = 0
+    }
 
     /** 일시정지·재개·다시 인식·화면 전환 시: 확정 국면을 버려 다음 프레임에서 반드시 새로 수읽기 */
     fun resetState() {
         fails = 0; candidate = null; candidateTurn = 0; candidateCount = 0
         stable = null; stableTurn = 0
+        lockedTurnBoard = null; lockedTurn = 0
     }
 
     fun resetAll() { resetState(); info = null }
@@ -91,7 +105,16 @@ class FrameAnalyzer(
             onGridChanged(ni)
         }
 
-        val turn = Vision.determineTurn(frame, gi.grid, board, rec.bottom)
+        val locked = lockedTurnBoard
+        val turn = if (locked != null && locked.contentEquals(board) && lockedTurn != 0) {
+            lockedTurn
+        } else {
+            if (locked != null && !locked.contentEquals(board)) {
+                lockedTurnBoard = null
+                lockedTurn = 0
+            }
+            Vision.determineTurn(frame, gi.grid, board, rec.bottom, stable, stableTurn)
+        }
         if (candidate != null && candidate!!.contentEquals(board) && candidateTurn == turn) {
             candidateCount++
         } else {

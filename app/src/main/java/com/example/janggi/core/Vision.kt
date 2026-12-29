@@ -136,10 +136,21 @@ class GridInfo(val w: Int, val h: Int, val grid: Grid, val rf: Float) {
     fun serialize() = "${w},${h},${grid.x0},${grid.y0},${grid.dx},${grid.dy},$rf"
 
     companion object {
-        fun parse(s: String): GridInfo? = try {
-            val t = s.trim().split(",")
-            GridInfo(t[0].toInt(), t[1].toInt(), Grid(t[2].toFloat(), t[3].toFloat(), t[4].toFloat(), t[5].toFloat()), t[6].toFloat())
-        } catch (e: Exception) { null }
+        fun parse(s: String): GridInfo? {
+            return try {
+                val t = s.trim().split(",")
+                if (t.size < 7) return null
+                val w = t[0].toInt(); val h = t[1].toInt()
+                val x0 = t[2].toFloat(); val y0 = t[3].toFloat()
+                val dx = t[4].toFloat(); val dy = t[5].toFloat()
+                val rf = t[6].toFloat()
+                if (w <= 0 || h <= 0 ||
+                    !x0.isFinite() || !y0.isFinite() || !dx.isFinite() || !dy.isFinite() || !rf.isFinite() ||
+                    dx < 8f || dy < 8f || rf !in 0.15f..0.45f
+                ) return null
+                GridInfo(w, h, Grid(x0, y0, dx, dy), rf)
+            } catch (e: Exception) { null }
+        }
     }
 }
 
@@ -191,15 +202,18 @@ object Vision {
         val rRingIn2 = (0.25f * cell).let { it * it }
         val rInk2 = (0.28f * cell).let { it * it }
         val step = max(1f, rOut / 10f)
+        val nSteps = ((2f * rOut) / step).toInt().coerceIn(0, 64)
 
         var ringTot = 0; var ringGray = 0; var ringGold = 0
         var ringGreen = 0; var ringRed = 0; var ringBlue = 0
         var inkBlue = 0; var inkGreen = 0; var inkRed = 0
 
-        var y = -rOut
-        while (y <= rOut) {
-            var x = -rOut
-            while (x <= rOut) {
+        for (yiStep in 0..nSteps) {
+            val y = -rOut + yiStep * step
+            if (y > rOut + 0.001f) break
+            for (xiStep in 0..nSteps) {
+                val x = -rOut + xiStep * step
+                if (x > rOut + 0.001f) break
                 val d2 = x * x + y * y
                 if (d2 <= rOut2) {
                     val xi = (cx + x).roundToInt(); val yi = (cy + y).roundToInt()
@@ -227,9 +241,7 @@ object Vision {
                         }
                     }
                 }
-                x += step
             }
-            y += step
         }
         if (ringTot < 5) return Pair(SKIN_CLASSIC, 0)
 
@@ -288,10 +300,13 @@ object Vision {
         var tan = 0; var tot = 0
         val cx = g.cx(c); val cy = g.cy(r)
         val step = max(1f, rad / 6f)
-        var y = -rad
-        while (y <= rad) {
-            var x = -rad
-            while (x <= rad) {
+        val nSteps = ((2f * rad) / step).toInt().coerceIn(0, 64)
+        for (yiStep in 0..nSteps) {
+            val y = -rad + yiStep * step
+            if (y > rad + 0.001f) break
+            for (xiStep in 0..nSteps) {
+                val x = -rad + xiStep * step
+                if (x > rad + 0.001f) break
                 if (x * x + y * y <= rad2) {
                     val xi = (cx + x).roundToInt(); val yi = (cy + y).roundToInt()
                     if (xi in 0 until f.width && yi in 0 until f.height) {
@@ -299,9 +314,7 @@ object Vision {
                         if (Px.isTan(f.pixel(xi, yi))) tan++
                     }
                 }
-                x += step
             }
-            y += step
         }
         return tot > 0 && tan < 0.4f * tot
     }
@@ -411,11 +424,14 @@ object Vision {
         val rOut = 0.56f * cell
         val rOut2 = rOut * rOut
         val step = max(1f, rOut / 12f)
+        val nSteps = ((2f * rOut) / step).toInt().coerceIn(0, 64)
         var tot = 0; var glow = 0
-        var y = -rOut
-        while (y <= rOut) {
-            var x = -rOut
-            while (x <= rOut) {
+        for (yiStep in 0..nSteps) {
+            val y = -rOut + yiStep * step
+            if (y > rOut + 0.001f) break
+            for (xiStep in 0..nSteps) {
+                val x = -rOut + xiStep * step
+                if (x > rOut + 0.001f) break
                 val d2 = x * x + y * y
                 if (d2 in rIn2..rOut2) {
                     val xi = (cx + x).roundToInt(); val yi = (cy + y).roundToInt()
@@ -424,9 +440,7 @@ object Vision {
                         if (Px.isGlow(f.pixel(xi, yi))) glow++
                     }
                 }
-                x += step
             }
-            y += step
         }
         return if (tot == 0) 0f else glow.toFloat() / tot
     }
@@ -464,20 +478,75 @@ object Vision {
         return true
     }
 
+    /** 광원이 없는 AI 앱용: 직전 확정 국면과 현재 국면 차이로 다음 착수 차례(CHO/HAN) 추정 */
+    fun deduceTurnFromPrevBoard(prev: IntArray, now: IntArray, prevTurn: Int): Int {
+        if (prev.size != 90 || now.size != 90 || prev.contentEquals(now)) return 0
+        val vacated = ArrayList<Int>(4)
+        val changedDest = ArrayList<Int>(4)
+        for (i in 0 until 90) {
+            if (prev[i] == now[i]) continue
+            if (prev[i] != 0 && now[i] == 0) vacated.add(i)
+            else if (now[i] != 0) changedDest.add(i)
+        }
+        // 1) 일반 1수 이동(비포획/포획)
+        if (vacated.size == 1 && changedDest.size == 1) {
+            val f = vacated[0]
+            val t = changedDest[0]
+            if (prev[f] == now[t]) {
+                return -sideOf(now[t])
+            }
+        }
+        // 2) 같은 칸 재포획(2수 연속 발생): 남아 있는 기물이 나중에 움직인 쪽
+        if (vacated.size == 2 && changedDest.size == 1) {
+            val f0 = vacated[0]
+            val f1 = vacated[1]
+            val t = changedDest[0]
+            if (sideOf(prev[f0]) != sideOf(prev[f1]) && (now[t] == prev[f0] || now[t] == prev[f1])) {
+                return -sideOf(now[t])
+            }
+        }
+        // 3) 서로 다른 칸 2수 이동(초 1수 + 한 1수) -> 차례 유지
+        if (vacated.size == 2 && changedDest.size == 2) {
+            val f0 = vacated[0]
+            val f1 = vacated[1]
+            val t0 = changedDest[0]
+            val t1 = changedDest[1]
+            if (prev[t0] == 0 && prev[t1] == 0 && sideOf(prev[f0]) != sideOf(prev[f1])) {
+                val matchA = prev[f0] == now[t0] && prev[f1] == now[t1]
+                val matchB = prev[f0] == now[t1] && prev[f1] == now[t0]
+                if ((matchA || matchB) && prevTurn != 0) return prevTurn
+            }
+        }
+        return 0
+    }
+
     /**
      * 현재 착수할 차례(CHO/HAN) 판별:
      * 1) 상대 궁 장군이면 상대 차례, 내 궁 장군이면 내 차례
      * 2) 마지막 착수 기물 광원(할로)이 있으면 그 반대편 차례
      * 3) 초기 32기물 배치(광원 없음)면 선공 초(CHO) 차례
-     * 4) 그 외에는 내(bottom) 차례로 간주
+     * 4) 광원이 없는 AI 앱에서는 직전 확정 국면 대비 이동 차이로 차례 역추적
+     * 5) 그 외에는 내(bottom) 차례로 간주
      */
-    fun determineTurn(f: Frame, g: Grid, board: IntArray, bottom: Int): Int {
+    fun determineTurn(
+        f: Frame,
+        g: Grid,
+        board: IntArray,
+        bottom: Int,
+        prevBoard: IntArray? = null,
+        prevTurn: Int = 0
+    ): Int {
         val pos = Position(board, bottom)
         if (MoveGen.isInCheck(pos, -bottom)) return -bottom
         if (MoveGen.isInCheck(pos, bottom)) return bottom
         val lastMover = detectLastMoverByGlow(f, g, board)
         if (lastMover != 0) return -lastMover
         if (isInitial32(board)) return CHO
+        if (prevBoard != null) {
+            if (prevBoard.contentEquals(board) && prevTurn != 0) return prevTurn
+            val deduced = deduceTurnFromPrevBoard(prevBoard, board, prevTurn)
+            if (deduced != 0) return deduced
+        }
         return bottom
     }
 
@@ -621,23 +690,25 @@ object Vision {
     /** 어두운 선 프로파일에 n개의 등간격 선을 2단계(거친 탐색→정밀 탐색)로 맞춘다. 반환 [시작, 간격] */
     private fun fitLines(profile: IntArray, lo: Int, hi: Int, n: Int): FloatArray? {
         val len = (hi - lo).toFloat()
-        if (len < 50f) return null
+        if (!len.isFinite() || len < 50f) return null
         val dMax = len / (n - 1)
         val dMin = len / (n - 1 + 2.4f)
         val coarse = max(0.25f, len / 1000f)
         var best = -1; var bs = 0f; var bd = 0f
 
-        var d = dMin
-        while (d <= dMax) {
-            var x0 = lo.toFloat()
+        val dSteps = ((dMax - dMin) / coarse).toInt().coerceIn(0, 1024)
+        for (di in 0..dSteps) {
+            val d = dMin + di * coarse
+            if (d > dMax + 0.001f) break
             val xEnd = hi - (n - 1) * d
-            while (x0 <= xEnd) {
+            val sSteps = ((xEnd - lo) / coarse).toInt().coerceIn(0, 1024)
+            for (si in 0..sSteps) {
+                val x0 = lo + si * coarse
+                if (x0 > xEnd + 0.001f) break
                 var sc = 0
                 for (k in 0 until n) sc += max3(profile, (x0 + k * d).roundToInt())
                 if (sc > best) { best = sc; bs = x0; bd = d }
-                x0 += coarse
             }
-            d += coarse
         }
         if (best <= 0) return null
 
@@ -647,17 +718,19 @@ object Vision {
             val dHi = min(dMax, bd + coarse * 2f)
             val sLo = max(lo.toFloat(), bs - coarse * 2f)
             val sHiBase = bs + coarse * 2f
-            var df = dLo
-            while (df <= dHi) {
+            val dfSteps = ((dHi - dLo) / 0.25f).toInt().coerceIn(0, 256)
+            for (di in 0..dfSteps) {
+                val df = dLo + di * 0.25f
+                if (df > dHi + 0.001f) break
                 val xEnd = min(sHiBase, hi - (n - 1) * df)
-                var x0 = sLo
-                while (x0 <= xEnd) {
+                val sfSteps = ((xEnd - sLo) / 0.25f).toInt().coerceIn(0, 256)
+                for (si in 0..sfSteps) {
+                    val x0 = sLo + si * 0.25f
+                    if (x0 > xEnd + 0.001f) break
                     var sc = 0
                     for (k in 0 until n) sc += max3(profile, (x0 + k * df).roundToInt())
                     if (sc > best) { best = sc; bs = x0; bd = df }
-                    x0 += 0.25f
                 }
-                df += 0.25f
             }
         }
         return floatArrayOf(bs, bd)

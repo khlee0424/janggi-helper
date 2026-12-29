@@ -363,6 +363,107 @@ class FlowTest {
         )
         assertNull(t.currentAppPkg)
     }
+
+    @Test fun nonGlowBoardDiffTurnDeductionCoversSingleMoveRecaptureAndTwoMoves() {
+        val init = Layouts.initial("EHEH", "EHEH", HAN)
+        // 1) 초 1수 이동(상단 (3,4)->(4,4)) -> 다음 차례 HAN
+        val afterCho = init.copyOf().apply {
+            this[4 * 9 + 4] = this[3 * 9 + 4]
+            this[3 * 9 + 4] = 0
+        }
+        assertEquals(HAN, Vision.deduceTurnFromPrevBoard(init, afterCho, CHO))
+
+        // 2) 한 1수 이동(하단 (6,4)->(5,4)) -> 다음 차례 CHO
+        val afterHan = afterCho.copyOf().apply {
+            this[5 * 9 + 4] = this[6 * 9 + 4]
+            this[6 * 9 + 4] = 0
+        }
+        assertEquals(CHO, Vision.deduceTurnFromPrevBoard(afterCho, afterHan, HAN))
+
+        // 3) 같은 칸 재포획 2수 연속: 남아 있는 기물이 나중에 움직인 쪽(-sideOf(now[t]))
+        val beforeRecap = IntArray(90).apply {
+            this[1 * 9 + 4] = PK
+            this[8 * 9 + 4] = -PK
+            this[3 * 9 + 0] = PR   // 초 차
+            this[5 * 9 + 0] = -PR  // 한 차
+            this[4 * 9 + 0] = -PP  // 중간 한 병
+        }
+        val afterRecap = IntArray(90).apply {
+            this[1 * 9 + 4] = PK
+            this[8 * 9 + 4] = -PK
+            this[4 * 9 + 0] = -PR  // 한 차가 (4,0)에 남아 생존 -> 한이 두 번째로 잡음 -> 다음 차례 CHO
+        }
+        assertEquals(CHO, Vision.deduceTurnFromPrevBoard(beforeRecap, afterRecap, CHO))
+
+        // 4) 서로 다른 칸 2수 이동 -> prevTurn 유지
+        val afterTwo = init.copyOf().apply {
+            this[4 * 9 + 4] = this[3 * 9 + 4]; this[3 * 9 + 4] = 0
+            this[5 * 9 + 4] = this[6 * 9 + 4]; this[6 * 9 + 4] = 0
+        }
+        assertEquals(CHO, Vision.deduceTurnFromPrevBoard(init, afterTwo, CHO))
+    }
+
+    @Test fun frameAnalyzerTurnLockPreventsOverlayFeedbackAndUnlocksOnMove() {
+        val a = FrameAnalyzer()
+        val rInit = settle(a, board) as FrameAnalyzer.Result.Stable
+        assertEquals(CHO, rInit.turn)
+
+        // 오버레이 픽셀 간섭 시나리오: 동일 보드에 HAN 광원이 생겨도 turnLock이 걸려 있으면 기존 turn(HAN) 유지
+        val boardArr = rInit.board.copyOf()
+        a.lockTurnForBoard(boardArr, HAN)
+        val selfGlowFrame = withGlowOn(6, 4) // 하단 한 말에 가짜 광원
+        val rLocked = settle(a, selfGlowFrame) as FrameAnalyzer.Result.Stable
+        assertEquals("Turn lock must hold HAN on unchanged board", HAN, rLocked.turn)
+
+        // 실제 잠금 해제 후에는 광원 판별대로 CHO로 전환
+        a.clearTurnLock()
+        val rUnlocked = settle(a, selfGlowFrame) as FrameAnalyzer.Result.Stable
+        assertEquals("Without lock, glow on HAN piece flips turn to CHO", CHO, rUnlocked.turn)
+    }
+
+    @Test fun expandedTransientOverlaysNeverDropActiveGame() {
+        val t = ForegroundGameTracker("com.example.janggi").apply {
+            homePackages = setOf("com.sec.android.app.launcher")
+            autoDetectedJanggi = setOf("com.example.kakaogame")
+        }
+        assertEquals(MonitorMode.ACTIVE_GAME, t.onWindowEvent("com.example.kakaogame", "GameActivity"))
+        for (transientPkg in listOf(
+            "android",
+            "com.android.permissioncontroller",
+            "com.google.android.permissioncontroller",
+            "com.samsung.android.permissioncontroller",
+            "com.samsung.android.game.gametools",
+            "com.samsung.android.game.gos",
+            "com.samsung.android.app.smartcapture",
+            "com.samsung.android.app.cocktailbarservice"
+        )) {
+            assertEquals(
+                "Transient $transientPkg must keep ACTIVE_GAME",
+                MonitorMode.ACTIVE_GAME,
+                t.onWindowEvent(transientPkg, "Dialog")
+            )
+            assertEquals("com.example.kakaogame", t.currentAppPkg)
+        }
+    }
+
+    @Test fun repetitionTrackerBoundsMemoryAcrossRepeatedChainBreaks() {
+        val tracker = RepetitionTracker()
+        val b = Layouts.initial("EHEH", "EHEH", HAN)
+        tracker.observe(b, HAN, HAN, CHO)
+        for (i in 0 until 350) {
+            val next = b.copyOf()
+            val dstRow = if (i % 2 == 0) 4 else 5
+            next[dstRow * 9 + 4] = next[3 * 9 + 4]
+            next[3 * 9 + 4] = 0
+            tracker.observe(next, HAN, HAN, HAN)
+        }
+        val snapsField = RepetitionTracker::class.java.getDeclaredField("boardSnapshots").apply { isAccessible = true }
+        val countsField = RepetitionTracker::class.java.getDeclaredField("moveCounts").apply { isAccessible = true }
+        val snapsSize = (snapsField.get(tracker) as List<*>).size
+        val countsSize = (countsField.get(tracker) as Map<*, *>).size
+        assertTrue("boardSnapshots must stay <= 160, got $snapsSize", snapsSize <= 160)
+        assertTrue("moveCounts must stay <= 512, got $countsSize", countsSize <= 512)
+    }
 }
 
 

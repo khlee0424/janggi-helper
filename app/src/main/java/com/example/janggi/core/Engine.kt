@@ -179,6 +179,55 @@ object MoveGen {
         }
         return out.toIntArray()
     }
+
+    /** 두 궁이 같은 열에서 사이에 기물 없이 마주 보는 빅장 상태 여부 */
+    fun isBikjang(pos: Position): Boolean {
+        var kc = -1
+        var kh = -1
+        val sq = pos.sq
+        for (i in 0 until 90) {
+            when (sq[i]) {
+                PK -> kc = i
+                -PK -> kh = i
+            }
+        }
+        if (kc < 0 || kh < 0) return false
+        val col = kc % 9
+        if (col != kh % 9) return false
+        val r0 = minOf(kc / 9, kh / 9)
+        val r1 = maxOf(kc / 9, kh / 9)
+        for (r in r0 + 1 until r1) {
+            if (sq[r * 9 + col] != 0) return false
+        }
+        return true
+    }
+
+    /** 현재 빅장이거나 상대가 단 1수만으로 즉시 빅장을 부를 수 있는지 판정 */
+    fun allowsImmediateBikjang(pos: Position, oppSide: Int): Boolean {
+        if (isBikjang(pos)) return true
+        val copy = pos.copy()
+        val sq = copy.sq
+        val oppMoves = legalMoves(copy, oppSide)
+        for (m in oppMoves) {
+            val from = moveFrom(m)
+            val to = moveTo(m)
+            val moved = sq[from]
+            val cap = sq[to]
+            sq[to] = moved
+            sq[from] = 0
+            val bj = isBikjang(copy)
+            sq[from] = moved
+            sq[to] = cap
+            if (bj) return true
+        }
+        return false
+    }
+
+    fun totalPieces(pos: Position): Int {
+        var c = 0
+        for (v in pos.sq) if (v != 0) c++
+        return c
+    }
 }
 
 data class CandidateMove(
@@ -220,7 +269,8 @@ class Engine {
         anchorFen: String? = null,
         uciHistory: List<String> = emptyList(),
         bannedUciMoves: Set<String> = emptySet(),
-        maxDepth: Int = 0
+        maxDepth: Int = 0,
+        fastSeedOnly: Boolean = false
     ): List<CandidateMove> {
         // 상대 궁이 이미 장군 상태라면 상대 차례(우리가 방금 장군을 부른 직후)이므로
         // 불법 FEN(상대 궁을 잡을 수 있는 국면)을 엔진에 보내지 않는다.
@@ -233,11 +283,25 @@ class Engine {
             return emptyList()
         }
 
+        val inCheck = MoveGen.isInCheck(position, side)
+        val pieceCount = MoveGen.totalPieces(position)
+
         // 모든 합법수가 금지되는 경우(예: 외길 장군 회피)에는 금지 목록을 해제해 합법 회피수를 반드시 추천한다.
         val hasUnbannedLegal = legalMoves.any {
             JanggiFen.screenMoveToUci(moveFrom(it), moveTo(it), position.bottom) !in bannedUciMoves
         }
         val effectiveBanned = if (hasUnbannedLegal) bannedUciMoves else emptySet()
+
+        val myKingIdx = position.sq.indexOfFirst { it == PK * side }
+        val myKingPassUci = if (myKingIdx >= 0) {
+            JanggiFen.screenMoveToUci(myKingIdx, myKingIdx, position.bottom)
+        } else null
+        // 중반(>14기물) 및 장군 상황에서는 한수 쉼(pass)을 루트 탐색에서 배제해 100% 노드를 유효 수읽기에 투입
+        val nativeBanMoves = if (pieceCount > 14 && !inCheck && myKingPassUci != null) {
+            effectiveBanned + myKingPassUci
+        } else {
+            effectiveBanned
+        }
 
         val proEntries = ProBook.lookup(position, side)
             .filter { it.uci !in effectiveBanned }
@@ -245,36 +309,52 @@ class Engine {
 
         val directFen = JanggiFen.toFen(position.sq, position.bottom, side)
         if (FairyStockfish.isReady()) {
-            val multiPv = if (proEntries.isNotEmpty()) max(topK, 3) else max(1, topK)
             val useHistory = anchorFen != null && uciHistory.isNotEmpty()
             val firstFen = if (useHistory) anchorFen!! else directFen
             val firstHist = if (useHistory) uciHistory else emptyList()
 
-            val nativeLines = FairyStockfish.search(
-                fen = firstFen,
-                historyMoves = firstHist,
-                banMoves = effectiveBanned,
-                multiPv = multiPv,
-                moveTimeMs = timeMs.toInt(),
-                maxDepth = maxDepth
-            )
-            if (nativeLines.isNotEmpty()) {
-                val ranked = rankWithProBook(position, side, nativeLines, proByUci, effectiveBanned, topK)
-                if (ranked.isNotEmpty()) return ranked
-            }
-
-            // 히스토리 기반 탐색이 비었거나 현재 국면 합법수와 어긋난 경우, 깨끗한 직접 FEN으로 한 번 더 탐색
-            if (useHistory) {
-                val retryLines = FairyStockfish.search(
-                    fen = directFen,
-                    historyMoves = emptyList(),
-                    banMoves = effectiveBanned,
-                    multiPv = multiPv,
-                    moveTimeMs = max(600L, timeMs / 2).toInt(),
+            fun runNativeQuery(ban: Collection<String>, mpv: Int, budgetMs: Int): List<NativePv> {
+                val primary = FairyStockfish.search(
+                    fen = firstFen,
+                    historyMoves = firstHist,
+                    banMoves = ban,
+                    multiPv = mpv,
+                    moveTimeMs = budgetMs,
                     maxDepth = maxDepth
                 )
-                if (retryLines.isNotEmpty()) {
-                    val ranked = rankWithProBook(position, side, retryLines, proByUci, effectiveBanned, topK)
+                if (primary.isNotEmpty()) return primary
+                if (useHistory) {
+                    return FairyStockfish.search(
+                        fen = directFen,
+                        historyMoves = emptyList(),
+                        banMoves = ban,
+                        multiPv = mpv,
+                        moveTimeMs = maxOf(400, budgetMs / 2),
+                        maxDepth = maxDepth
+                    )
+                }
+                return emptyList()
+            }
+
+            // Split-Beam MultiPV=1: 1순위에 72% 집중 탐색 후 핫 TT를 유지한 채 1순위를 제외하고 2순위를 28% 단일빔 탐색
+            if (!fastSeedOnly && topK >= 2 && timeMs >= 1100L && legalMoves.size >= 2) {
+                val t1 = (timeMs * 72L / 100L).toInt().coerceAtLeast(600)
+                val lines1 = runNativeQuery(nativeBanMoves, mpv = 1, budgetMs = t1)
+                val best1 = lines1.firstOrNull()
+                if (best1 != null) {
+                    val t2 = (timeMs - t1).toInt().coerceAtLeast(300)
+                    val lines2 = runNativeQuery(nativeBanMoves + best1.firstMoveUci, mpv = 1, budgetMs = t2)
+                    val combined = ArrayList<NativePv>(2)
+                    combined.add(best1)
+                    lines2.firstOrNull()?.let { combined.add(it.copy(multiPv = 2)) }
+                    val ranked = rankWithProBook(position, side, combined, proByUci, effectiveBanned, topK)
+                    if (ranked.isNotEmpty()) return ranked
+                }
+            } else {
+                val multiPv = max(1, topK)
+                val nativeLines = runNativeQuery(nativeBanMoves, mpv = multiPv, budgetMs = timeMs.toInt())
+                if (nativeLines.isNotEmpty()) {
+                    val ranked = rankWithProBook(position, side, nativeLines, proByUci, effectiveBanned, topK)
                     if (ranked.isNotEmpty()) return ranked
                 }
             }
@@ -294,6 +374,26 @@ class Engine {
         }
     }
 
+    /** 3단계 초심층 단일빔(MultiPV=1) 재검증용 최선수 탐색 */
+    fun searchSingleBest(
+        position: Position,
+        side: Int,
+        timeMs: Long,
+        anchorFen: String? = null,
+        uciHistory: List<String> = emptyList(),
+        bannedUciMoves: Set<String> = emptySet()
+    ): CandidateMove? =
+        searchTopMoves(
+            position = position,
+            side = side,
+            timeMs = timeMs,
+            topK = 1,
+            anchorFen = anchorFen,
+            uciHistory = uciHistory,
+            bannedUciMoves = bannedUciMoves,
+            fastSeedOnly = true
+        ).firstOrNull()
+
     /** 하위 호환용 단일 최선수 반환 */
     fun search(position: Position, side: Int, timeMs: Long, maxDepth: Int = 7): SearchResult? {
         val top = searchTopMoves(position, side, timeMs, topK = 1, maxDepth = if (FairyStockfish.isReady()) 0 else maxDepth)
@@ -310,6 +410,8 @@ class Engine {
         topK: Int
     ): List<CandidateMove> {
         val inCheck = MoveGen.isInCheck(pos, side)
+        val totalPieces = MoveGen.totalPieces(pos)
+        val alreadyBikjang = MoveGen.isBikjang(pos)
         val legalSet = MoveGen.legalMoves(pos, side).toHashSet()
         data class RawCand(
             val from: Int,
@@ -324,6 +426,11 @@ class Engine {
         )
 
         val bestNnueCp = nativeLines.first().scoreCp
+        val hasNonPassInLines = nativeLines.any { nl ->
+            if (nl.firstMoveUci in bannedUci) return@any false
+            val pair = JanggiFen.uciToScreenMove(nl.firstMoveUci, pos.bottom) ?: return@any false
+            pair.first != pair.second && makeMove(pair.first, pair.second) in legalSet
+        }
         val cands = ArrayList<RawCand>(nativeLines.size)
         val seenMoves = HashSet<Int>()
 
@@ -333,19 +440,47 @@ class Engine {
             val (from, to) = pair
             val isPass = (from == to)
             if (isPass && inCheck) continue
+            if (isPass && totalPieces > 12 && legalSet.isNotEmpty() && hasNonPassInLines) continue
             val mv = makeMove(from, to)
             if (!isPass && mv !in legalSet) continue
             if (!seenMoves.add(mv)) continue
 
             val pro = proByUci[nl.firstMoveUci]
-            // 장군 상황이 아니고, NNUE 검증 결과 1위 대비 30cp 이내이며 프로 기보(2국 이상 또는 승률 55%+)로 검증된 수에만 가산점
-            val proBonus = if (!inCheck && pro != null && (pro.games >= 2 || pro.winRatePct >= 55) &&
-                nl.mateIn == null && (bestNnueCp - nl.scoreCp) <= 30
+            // 장군 상황이 아니고 초반(>=26기물), 승률 48%+, 표본 2국+, NNUE 1위 대비 18cp 이내인 검증 수에만 소폭 가산점
+            val proBonus = if (
+                !inCheck && totalPieces >= 26 && pro != null &&
+                pro.games >= 2 && pro.winRatePct >= 48 &&
+                nl.mateIn == null && (bestNnueCp - nl.scoreCp) <= 18
             ) {
-                minOf(32.0, kotlin.math.ln(pro.games.toDouble() + 1.0) * 7.5) + (pro.winRatePct - 50) * 0.28
+                (minOf(14.0, kotlin.math.ln(pro.games.toDouble() + 1.0) * 3.5) +
+                    ((pro.winRatePct - 50).coerceIn(-2, 25)) * 0.12).coerceAtMost(16.0)
             } else 0.0
-            // 한수 쉼(pass)은 확실한 점수 우세 종반이 아니면 후순위 처리
-            val passPenalty = if (isPass && nl.scoreCp < 150) -120.0 else 0.0
+
+            // 중반 한수 쉼(pass)은 강력 차단, 종반에서도 실제 수 대비 45cp 이상 명확히 유리할 때만 허용
+            val passPenalty = when {
+                !isPass -> 0.0
+                totalPieces > 12 && legalSet.isNotEmpty() -> -5000.0
+                else -> -45.0
+            }
+
+            // 빅장 방어: 유리할 때(+200cp+) 빅장 유발/허용 수 감점, 크게 불리할 때(-350cp 이하) 빅장 유도 가산점
+            val bikjangAdj = if (!alreadyBikjang && (nl.scoreCp >= 200 || bestNnueCp <= -350)) {
+                val after = pos.copy()
+                if (!isPass) {
+                    after.sq[to] = after.sq[from]
+                    after.sq[from] = 0
+                }
+                when {
+                    nl.scoreCp >= 200 && nl.mateIn == null -> when {
+                        MoveGen.isBikjang(after) -> -280.0
+                        MoveGen.allowsImmediateBikjang(after, -side) -> -220.0
+                        else -> 0.0
+                    }
+                    bestNnueCp <= -350 && MoveGen.isBikjang(after) -> 40.0
+                    else -> 0.0
+                }
+            } else 0.0
+
             cands.add(
                 RawCand(
                     from = from,
@@ -356,7 +491,7 @@ class Engine {
                     depth = nl.depth,
                     uci = nl.firstMoveUci,
                     pro = pro,
-                    rankScore = nl.scoreCp + proBonus + passPenalty
+                    rankScore = nl.scoreCp + proBonus + passPenalty + bikjangAdj
                 )
             )
         }

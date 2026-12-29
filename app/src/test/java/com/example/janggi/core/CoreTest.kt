@@ -633,4 +633,100 @@ class CoreTest {
         assertNull("Advisor outside palace must be rejected",
             Vision.recognize(advisorOutsidePalace, GridInfo(start.width, start.height, sg, Vision.RF)).first.board)
     }
+
+    @Test fun middlegamePassSuppressedAndSplitBeamReturnsTwoDistinctMoves() {
+        val engine = Engine()
+        // 기물 >14개인 중반 유리 국면(초 +1차/졸 등 우세): 한수 쉼(pass)을 절대 추천하지 않고 Split-Beam으로 서로 다른 2수를 반환해야 함
+        val pos = Position(Layouts.initial("EHEH", "EHEH", CHO), CHO).apply {
+            sq[0 * 9 + 8] = 0 // 상대 차 제거로 +13점 이상 유리
+        }
+        val moves = engine.searchTopMoves(pos, CHO, timeMs = 1200L, topK = 2, fastSeedOnly = false)
+        assertEquals("Split-beam must return 2 top moves", 2, moves.size)
+        assertNotEquals("Top 2 moves must be distinct", moves[0].uci, moves[1].uci)
+        for (m in moves) {
+            assertFalse("Middlegame must not recommend pass: $m", m.isPass)
+        }
+
+        val single = engine.searchSingleBest(pos, CHO, timeMs = 500L)
+        assertNotNull("searchSingleBest must return a move", single)
+        assertFalse("searchSingleBest must not pass in middlegame", single!!.isPass)
+    }
+
+    @Test fun bikjangDetectionAndAvoidance() {
+        val posBikjang = Position(IntArray(90), HAN).apply {
+            sq[1 * 9 + 4] = PK
+            sq[8 * 9 + 4] = -PK
+        }
+        assertTrue("Facing kings with empty file must be bikjang", MoveGen.isBikjang(posBikjang))
+
+        val posBlocked = posBikjang.copy().apply { sq[4 * 9 + 4] = PR }
+        assertFalse("Blocked file is not bikjang", MoveGen.isBikjang(posBlocked))
+
+        // 한(+차 우세)이 포진한 상태에서, 차가 4열 밖으로 빠지면 즉시 빅장이 되는 상황 검증
+        val posCanAllow = Position(IntArray(90), HAN).apply {
+            sq[1 * 9 + 4] = PK
+            sq[8 * 9 + 4] = -PK
+            sq[5 * 9 + 3] = -PR
+        }
+        assertTrue("Opening file 4 or leaving king on file 4 allows immediate bikjang", MoveGen.allowsImmediateBikjang(posCanAllow, CHO))
+    }
+
+    @Test fun proBookRejectsLowWinRateBonus() {
+        val pos = Position(Layouts.initial("EHEH", "EHEH", CHO), CHO)
+        val engine = Engine()
+        // lowWinRate(30%) pro entry must not beat a higher-scored NNUE move
+        val legal = MoveGen.legalMoves(pos, CHO)
+        val uci0 = JanggiFen.screenMoveToUci(moveFrom(legal[0]), moveTo(legal[0]), pos.bottom)
+        val uci1 = JanggiFen.screenMoveToUci(moveFrom(legal[1]), moveTo(legal[1]), pos.bottom)
+        val method = Engine::class.java.getDeclaredMethod(
+            "rankWithProBook",
+            Position::class.java,
+            Int::class.javaPrimitiveType,
+            List::class.java,
+            Map::class.java,
+            Set::class.java,
+            Int::class.javaPrimitiveType
+        )
+        method.isAccessible = true
+        val nativeLines = listOf(
+            NativePv(1, 14, 100, null, uci0, uci0),
+            NativePv(2, 14, 98, null, uci1, uci1)
+        )
+        val proMap = mapOf(uci1 to ProBookEntry(uci1, games = 50, winRatePct = 30))
+        @Suppress("UNCHECKED_CAST")
+        val ranked = method.invoke(engine, pos, CHO, nativeLines, proMap, emptySet<String>(), 2) as List<CandidateMove>
+        assertEquals("Low win-rate pro book move must never overtake higher NNUE move", uci0, ranked[0].uci)
+    }
+
+    @Test fun downsampled720pBoardRecognizedCleanly() {
+        val big = frame("start_big.jpg")
+        val tw = 720
+        val th = ((big.height.toFloat() * tw / big.width).toInt()) and 1.inv()
+        val px = IntArray(tw * th)
+        for (y in 0 until th) {
+            val sy = (y * big.height) / th
+            for (x in 0 until tw) {
+                val sx = (x * big.width) / tw
+                px[y * tw + x] = big.pixel(sx, sy)
+            }
+        }
+        val scaled = ArrayFrame(tw, th, px)
+        val (g, err) = Vision.detectGrid(scaled)
+        assertNotNull("720p grid detect failed: $err", g)
+        val (rec, _) = Vision.recognize(scaled, GridInfo(tw, th, g!!, Vision.RF))
+        assertNotNull("720p recognize failed: ${rec.err}", rec.board)
+        assertArrayEquals(Layouts.initial("EHEH", "EHEH", HAN), rec.board)
+    }
+
+    @Test fun corruptedGridInfoParseReturnsNull() {
+        assertNull(GridInfo.parse("1080,1920,NaN,100,80,80,0.28"))
+        assertNull(GridInfo.parse("1080,1920,10,Infinity,80,80,0.28"))
+        assertNull(GridInfo.parse("1080,1920,10,100,-5,80,0.28"))
+        assertNull(GridInfo.parse("1080,1920,10,100,4,80,0.28"))
+        assertNull(GridInfo.parse("1080,1920,10,100,80,80,0.99"))
+        assertNull(GridInfo.parse("0,1920,10,100,80,80,0.28"))
+        assertNull(GridInfo.parse("bad,input"))
+        assertNotNull(GridInfo.parse("720,1390,36,240,80.5,71.2,0.28"))
+    }
 }
+

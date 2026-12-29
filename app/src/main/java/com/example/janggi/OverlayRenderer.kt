@@ -7,8 +7,8 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
 import android.view.View
-import android.view.WindowManager
 import com.example.janggi.core.Grid
+import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.hypot
@@ -34,14 +34,16 @@ internal class OverlayView(ctx: Context) : View(ctx) {
     var status: String = ""
     var frameWidth: Int = 0
     var frameHeight: Int = 0
+    var displayWidth: Int = 0
+    var displayHeight: Int = 0
 
     private val loc = IntArray(2)
     private val dp = resources.displayMetrics.density
     private val sp = resources.displayMetrics.scaledDensity
 
-    // 1순위 = 선명한 빨간색, 2순위 = 선명한 주황색
+    // 1순위 = 선명한 빨간색, 2순위 = 진한 주황색 (G=124 -> 광원 감지 기준 g>=208 과 분리)
     private val COLOR_RANK1 = Color.rgb(255, 32, 32)
-    private val COLOR_RANK2 = Color.rgb(255, 148, 0)
+    private val COLOR_RANK2 = Color.rgb(255, 124, 0)
 
     private val outlineStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
@@ -72,14 +74,26 @@ internal class OverlayView(ctx: Context) : View(ctx) {
     }
     private val keepClearPath = Path()
     private val arrowPath = Path()
+    private val bannerRect = RectF()
+    private val bannerLines = ArrayList<Pair<Int, String>>(3)
+
+    /** (px, py) 에서 선분 (x1, y1)-(x2, y2) 까지의 최단 거리 */
+    private fun distToSegment(px: Float, py: Float, x1: Float, y1: Float, x2: Float, y2: Float): Float {
+        val dx = x2 - x1
+        val dy = y2 - y1
+        val len2 = dx * dx + dy * dy
+        if (len2 < 1e-4f) return hypot(px - x1, py - y1)
+        val t = (((px - x1) * dx + (py - y1) * dy) / len2).coerceIn(0f, 1f)
+        return hypot(px - (x1 + t * dx), py - (y1 + t * dy))
+    }
 
     override fun onDraw(canvas: Canvas) {
         getLocationOnScreen(loc)
         canvas.translate(-loc[0].toFloat(), -loc[1].toFloat())
         val rawGrid = grid
-        val disp = context.getSystemService(WindowManager::class.java).maximumWindowMetrics.bounds
-        val dw = disp.width()
-        val dh = disp.height()
+        // Binder IPC 제거: CaptureService 가 전달한 displayWidth/displayHeight 우선 사용
+        val dw = if (displayWidth > 0) displayWidth else width
+        val dh = if (displayHeight > 0) displayHeight else height
         val g = if (rawGrid != null && frameWidth > 0 && frameHeight > 0 && dw > 0 && dh > 0 &&
             (frameWidth != dw || frameHeight != dh)
         ) {
@@ -93,38 +107,58 @@ internal class OverlayView(ctx: Context) : View(ctx) {
 
         if (g != null && st != null && st.moves.isNotEmpty()) {
             val cell = min(g.dx, g.dy)
-            // 모든 교차점 중심(반지름 0.40*cell)을 클리핑 제외해 재캡처 시 기물·스킨 판별 자기 간섭을 차단
+            val m1 = st.moves.firstOrNull { it.rank == 1 }
+            val m2 = st.moves.firstOrNull { it.rank == 2 }
+            val sameFrom = (m1 != null && m2 != null && m1.from == m2.from)
+            val sameTo = (m1 != null && m2 != null && m1.to == m2.to)
+
+            // 전체 90칸 대신 화살표 경로 주변(여유 반경 내) 교차점만 클리핑 제외해 GPU 부하 대폭 절감
             keepClearPath.reset()
             val safeRad = 0.40f * cell
-            for (r in 0..9) {
-                for (c in 0..8) {
-                    keepClearPath.addCircle(g.cx(c), g.cy(r), safeRad, Path.Direction.CW)
+            val hitThr = safeRad + 0.65f * cell
+            val minR = minOf(m1?.from?.div(9) ?: 9, m1?.to?.div(9) ?: 9, m2?.from?.div(9) ?: 9, m2?.to?.div(9) ?: 9)
+                .minus(1).coerceAtLeast(0)
+            val maxR = maxOf(m1?.from?.div(9) ?: 0, m1?.to?.div(9) ?: 0, m2?.from?.div(9) ?: 0, m2?.to?.div(9) ?: 0)
+                .plus(1).coerceAtMost(9)
+            val minC = minOf(m1?.from?.rem(9) ?: 8, m1?.to?.rem(9) ?: 8, m2?.from?.rem(9) ?: 8, m2?.to?.rem(9) ?: 8)
+                .minus(1).coerceAtLeast(0)
+            val maxC = maxOf(m1?.from?.rem(9) ?: 0, m1?.to?.rem(9) ?: 0, m2?.from?.rem(9) ?: 0, m2?.to?.rem(9) ?: 0)
+                .plus(1).coerceAtMost(8)
+
+            for (r in minR..maxR) {
+                val cy = g.cy(r)
+                for (c in minC..maxC) {
+                    val cx = g.cx(c)
+                    val nearM1 = m1 != null && distToSegment(
+                        cx, cy, g.cx(m1.from % 9), g.cy(m1.from / 9), g.cx(m1.to % 9), g.cy(m1.to / 9)
+                    ) <= hitThr
+                    val nearM2 = m2 != null && distToSegment(
+                        cx, cy, g.cx(m2.from % 9), g.cy(m2.from / 9), g.cx(m2.to % 9), g.cy(m2.to / 9)
+                    ) <= hitThr
+                    if (nearM1 || nearM2) {
+                        keepClearPath.addCircle(cx, cy, safeRad, Path.Direction.CW)
+                    }
                 }
             }
 
             canvas.save()
             canvas.clipOutPath(keepClearPath)
 
-            val m1 = st.moves.firstOrNull { it.rank == 1 }
-            val m2 = st.moves.firstOrNull { it.rank == 2 }
-            val sameFrom = (m1 != null && m2 != null && m1.from == m2.from)
-            val sameTo = (m1 != null && m2 != null && m1.to == m2.to)
-
             // 2순위(주황색)를 먼저 그리고 1순위(빨간색)를 위에 그려 가독성 확보
             if (m2 != null) {
-                drawRecommendation(canvas, g, m2, COLOR_RANK2, sameFrom, sameTo)
+                drawRecommendation(canvas, g, m2, COLOR_RANK2, sameFrom, sameTo, dw)
             }
             if (m1 != null) {
-                drawRecommendation(canvas, g, m1, COLOR_RANK1, sameFrom, sameTo)
+                drawRecommendation(canvas, g, m1, COLOR_RANK1, sameFrom, sameTo, dw)
             }
             canvas.restore()
 
-            drawMultiLineBanner(canvas, g, st)
+            drawMultiLineBanner(canvas, g, st, dw, dh)
             return
         }
 
         if (status.isNotEmpty()) {
-            drawSingleBanner(canvas, g, status)
+            drawSingleBanner(canvas, g, status, dw, dh)
         }
     }
 
@@ -134,7 +168,8 @@ internal class OverlayView(ctx: Context) : View(ctx) {
         mv: MoveVisual,
         color: Int,
         sameFrom: Boolean,
-        sameTo: Boolean
+        sameTo: Boolean,
+        dw: Int
     ) {
         val cell = min(g.dx, g.dy)
         val fx = g.cx(mv.from % 9)
@@ -166,7 +201,6 @@ internal class OverlayView(ctx: Context) : View(ctx) {
             if (dist > fromRad + toRad + 4f) {
                 val ux = dx / dist
                 val uy = dy / dist
-                // 같은 경로에 겹치지 않도록 2순위는 아주 살짝 평행 오프셋
                 val perpX = if (sameFrom && sameTo) -uy * 0.06f * cell else 0f
                 val perpY = if (sameFrom && sameTo) ux * 0.06f * cell else 0f
 
@@ -204,11 +238,11 @@ internal class OverlayView(ctx: Context) : View(ctx) {
             }
         }
 
-        // 3) 도착 칸 모서리(교차점 사이 빈 공간)에 "1" / "2" 순위 배지 표시
+        // 3) 도착 칸 바깥 모서리(광원 감지 0.56*cell 밖)에 "1" / "2" 순위 배지 표시
         val badgeR = 0.16f * cell
         val cornerSignY = if (sameTo && mv.rank == 2) 1f else -1f
-        val bx = (tx + 0.46f * g.dx).coerceIn(badgeR + 4f, width - badgeR - 4f)
-        val by = ty + cornerSignY * 0.46f * g.dy
+        val bx = (tx + 0.58f * g.dx).coerceIn(badgeR + 4f, dw - badgeR - 4f)
+        val by = ty + cornerSignY * 0.58f * g.dy
         fillPaint.color = 0xDD000000.toInt()
         canvas.drawCircle(bx, by, badgeR + 1.5f * dp, fillPaint)
         fillPaint.color = color
@@ -218,48 +252,64 @@ internal class OverlayView(ctx: Context) : View(ctx) {
         canvas.drawText(mv.rank.toString(), bx, by - textOffset, badgeText)
     }
 
-    private fun drawMultiLineBanner(canvas: Canvas, g: Grid, st: OverlayState) {
+    private fun computeBannerTop(g: Grid, boxH: Float, dh: Int): Float {
+        val boardTopLimit = g.y0 - 0.52f * g.dy
+        val boardBottomLimit = g.cy(9) + 0.52f * g.dy
+        return when {
+            boardTopLimit >= boxH + 6f * dp -> (boardTopLimit - boxH).coerceAtLeast(4f * dp)
+            dh - boardBottomLimit >= boxH + 6f * dp -> boardBottomLimit + 4f * dp
+            else -> 4f * dp
+        }
+    }
+
+    private fun drawMultiLineBanner(canvas: Canvas, g: Grid, st: OverlayState, dw: Int, dh: Int) {
         val lineH = bannerText.textSize * 1.42f
-        val lines = ArrayList<Pair<Int, String>>(3)
+        bannerLines.clear()
         for (mv in st.moves) {
             val c = if (mv.rank == 1) COLOR_RANK1 else COLOR_RANK2
-            lines.add(c to mv.label)
+            bannerLines.add(c to mv.label)
         }
         if (st.note.isNotEmpty()) {
-            lines.add(Color.LTGRAY to st.note)
+            bannerLines.add(Color.LTGRAY to st.note)
         }
 
         val dotR = bannerText.textSize * 0.34f
         var maxW = 0f
-        for ((_, text) in lines) {
+        for ((_, text) in bannerLines) {
             val w = bannerText.measureText(text)
             if (w > maxW) maxW = w
         }
 
         val padX = 14f * dp
         val padY = 8f * dp
-        val boxH = lines.size * lineH + padY * 1.6f
+        val boxH = bannerLines.size * lineH + padY * 1.6f
         val boxW = maxW + padX * 2 + dotR * 3.5f
-        // 보드 최상단 기물(0행)과 절대 겹치지 않도록 0행 위쪽 여백 영역에 배치
-        val bottomY = (g.y0 - 0.62f * g.dy).coerceAtLeast(boxH + 12f * dp)
-        val topY = (bottomY - boxH).coerceAtLeast(8f * dp)
-        val rect = RectF(14f * dp, topY, (14f * dp + boxW).coerceAtMost(width - 10f * dp), topY + boxH)
-        canvas.drawRoundRect(rect, 12f * dp, 12f * dp, bannerBg)
+        val topY = computeBannerTop(g, boxH, dh)
+        bannerRect.set(
+            14f * dp,
+            topY,
+            (14f * dp + boxW).coerceAtMost(dw - 10f * dp),
+            topY + boxH
+        )
+        canvas.drawRoundRect(bannerRect, 12f * dp, 12f * dp, bannerBg)
 
-        for ((i, pair) in lines.withIndex()) {
-            val (dotColor, text) = pair
-            val baseY = rect.top + padY + (i + 0.82f) * lineH
+        for (i in bannerLines.indices) {
+            val (dotColor, text) = bannerLines[i]
+            val baseY = bannerRect.top + padY + (i + 0.82f) * lineH
             fillPaint.color = dotColor
-            canvas.drawCircle(rect.left + padX, baseY - bannerText.textSize * 0.34f, dotR, fillPaint)
-            canvas.drawText(text, rect.left + padX + dotR * 2.4f, baseY, bannerText)
+            canvas.drawCircle(bannerRect.left + padX, baseY - bannerText.textSize * 0.34f, dotR, fillPaint)
+            canvas.drawText(text, bannerRect.left + padX + dotR * 2.4f, baseY, bannerText)
         }
     }
 
-    private fun drawSingleBanner(canvas: Canvas, g: Grid?, msg: String) {
-        val y = (g?.let { it.y0 - it.dy * 0.9f } ?: (72f * dp)).coerceAtLeast(44f * dp)
+    private fun drawSingleBanner(canvas: Canvas, g: Grid?, msg: String, dw: Int, dh: Int) {
+        val boxH = bannerText.textSize * 1.95f
+        val topY = if (g != null) computeBannerTop(g, boxH, dh) else 44f * dp
         val w = bannerText.measureText(msg)
-        val rect = RectF(14f * dp, y - bannerText.textSize * 1.35f, w + 46f * dp, y + bannerText.textSize * 0.6f)
-        canvas.drawRoundRect(rect, 12f * dp, 12f * dp, bannerBg)
-        canvas.drawText(msg, 28f * dp, y, bannerText)
+        val right = (14f * dp + w + 32f * dp).coerceAtMost(dw - 10f * dp)
+        bannerRect.set(14f * dp, topY, right, topY + boxH)
+        canvas.drawRoundRect(bannerRect, 12f * dp, 12f * dp, bannerBg)
+        val textY = topY + bannerText.textSize * 1.32f
+        canvas.drawText(msg, 28f * dp, textY, bannerText)
     }
 }

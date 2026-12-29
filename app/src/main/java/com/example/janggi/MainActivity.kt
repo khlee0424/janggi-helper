@@ -171,14 +171,15 @@ class MainActivity : ComponentActivity() {
             statusView.postDelayed({ refreshStatus() }, 220L)
         })
 
-        root.addView(sectionHeader("탑재 엔진 · 기능 (v3.7)"))
+        root.addView(sectionHeader("탑재 엔진 · 안정성 (v4.0)"))
         root.addView(TextView(this).apply {
             textSize = 13.5f
-            text = "• 대한장기협회 프로 기보 2,430국 기반 29,207국면 확장 DB\n" +
-                "• Fairy-Stockfish 장기 신경망(janggi-9991472750de.nnue) + ARMv8.2 DotProd 가속\n" +
-                "• 광원(마지막 착수 말) 감지로 내 순서일 때만 심층 수읽기(MultiPV=2)\n" +
-                "• 포 장군·핀·기물 수/궁성 정밀 검증, 반복수 3회 자동 회피\n" +
-                "• 1순위(빨간색) · 2순위(주황색) 동시 화살표 및 평가값 표시\n\n" +
+            text = "• Split-Beam MultiPV=1 3단계 점진적 심층 수읽기 (1차 0.7초 → 심층 → 최종 초심층)\n" +
+                "• Full-LTO + Precomputed Magics ARMv8.2 DotProd 가속 (최대 4코어 · 배경 우선순위)\n" +
+                "• 프로 9단 진영별 가중치 + NNUE 교차검증 포진 북(29,207국면)\n" +
+                "• 중반 한수 쉼 낭비 차단, 빅장 무승부 회피, 비광원 AI 국면변화 차례 추정\n" +
+                "• 720p 저전력 제로-버퍼 캡처(Image 즉시 반환 · 대기/화면꺼짐 Surface 분리)\n" +
+                "• 오버레이 IPC/스텐실 최적화, 반복추적 메모리 상한 및 프리징·재부팅 원천 차단\n\n" +
                 "※ 연습·AI 대전·복기 연구용으로 사용하세요. (자동 터치/대리 착수 기능 없음)"
         })
 

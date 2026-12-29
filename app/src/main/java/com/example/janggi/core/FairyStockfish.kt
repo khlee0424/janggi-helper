@@ -1,6 +1,9 @@
 package com.example.janggi.core
 
 import java.io.File
+import java.io.FileInputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
 data class NativePv(
     val multiPv: Int,
@@ -15,14 +18,36 @@ data class NativePv(
  * Fairy-Stockfish (janggimodern + janggi-9991472750de.nnue) JNI 브리지.
  */
 object FairyStockfish {
+    private const val AT_NULL = 0L
+    private const val AT_HWCAP = 16L
+    private const val HWCAP_ASIMDDP = 1L shl 20
+
     @Volatile
     private var loaded = false
 
     @Volatile
     private var initialized = false
 
-    private fun cpuSupportsDotProd(): Boolean =
-        runCatching { File("/proc/cpuinfo").readText().contains("asimddp") }.getOrDefault(false)
+    private fun cpuSupportsDotProd(): Boolean {
+        val auxvSupported = runCatching {
+            val bytes = FileInputStream("/proc/self/auxv").use { it.readBytes() }
+            if (bytes.size >= 16) {
+                val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+                val maxEntries = minOf(128, bytes.size / 16)
+                for (i in 0 until maxEntries) {
+                    val type = buf.getLong(i * 16)
+                    val value = buf.getLong(i * 16 + 8)
+                    if (type == AT_NULL) break
+                    if (type == AT_HWCAP) {
+                        return@runCatching (value and HWCAP_ASIMDDP) != 0L
+                    }
+                }
+            }
+            null
+        }.getOrNull()
+        if (auxvSupported != null) return auxvSupported
+        return runCatching { File("/proc/cpuinfo").readText().contains("asimddp") }.getOrDefault(false)
+    }
 
     fun ensureLoaded(explicitLibPath: String? = null): Boolean {
         if (loaded) return true

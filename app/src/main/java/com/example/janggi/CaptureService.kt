@@ -5,8 +5,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
@@ -15,29 +17,82 @@ import android.media.Image
 import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
+import android.os.Process
 import android.os.SystemClock
 import android.view.View
 import android.view.WindowManager
 import com.example.janggi.core.*
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.min
+import kotlin.math.roundToInt
 
-/** MediaProjection 이미지를 복사 없이 읽는 Frame (RGBA_8888) */
-private class ImageFrame(private val image: Image) : ClosableFrame {
-    override fun close() = image.close()
-    private val plane = image.planes[0]
-    private val buf = plane.buffer
-    private val rs = plane.rowStride
-    override val width = image.width
-    override val height = image.height
-    override fun pixel(x: Int, y: Int): Int {
-        val i = y * rs + x * 4
-        val r = buf.get(i).toInt() and 255
-        val g = buf.get(i + 1).toInt() and 255
-        val b = buf.get(i + 2).toInt() and 255
-        return (255 shl 24) or (r shl 16) or (g shl 8) or b
+/**
+ * Hardware GraphicBuffer를 즉시 반환하기 위한 2-슬롯 재사용 IntArray 스냅샷 풀.
+ * android.media.Image 는 복사 직후 finally 에서 즉시 close() 되어 SurfaceFlinger/DMA-BUF 점유 시간이 < 2ms 로 유지된다.
+ */
+private class SnapshotPool {
+    private class Slot : ClosableFrame {
+        var buf = IntArray(0)
+        override var width = 0
+        override var height = 0
+        var inUse = false
+        override fun pixel(x: Int, y: Int): Int = buf[y * width + x]
+        override fun close() {
+            inUse = false
+        }
+    }
+
+    private val slots = arrayOf(Slot(), Slot())
+
+    fun copyFromRgbaImage(image: Image): ClosableFrame? {
+        val w = image.width
+        val h = image.height
+        if (w <= 0 || h <= 0) return null
+        val slot = slots.firstOrNull { !it.inUse } ?: slots[0]
+        val total = w * h
+        if (slot.buf.size != total) {
+            slot.buf = IntArray(total)
+        }
+        val plane = image.planes[0]
+        val src = plane.buffer
+        val rowStride = plane.rowStride
+        val pixelStride = plane.pixelStride
+        val dst = slot.buf
+        if (pixelStride == 4) {
+            var di = 0
+            for (y in 0 until h) {
+                var si = y * rowStride
+                for (x in 0 until w) {
+                    val r = src.get(si).toInt() and 255
+                    val g = src.get(si + 1).toInt() and 255
+                    val b = src.get(si + 2).toInt() and 255
+                    dst[di++] = (255 shl 24) or (r shl 16) or (g shl 8) or b
+                    si += 4
+                }
+            }
+        } else {
+            var di = 0
+            for (y in 0 until h) {
+                var si = y * rowStride
+                for (x in 0 until w) {
+                    val r = src.get(si).toInt() and 255
+                    val g = src.get(si + 1).toInt() and 255
+                    val b = src.get(si + 2).toInt() and 255
+                    dst[di++] = (255 shl 24) or (r shl 16) or (g shl 8) or b
+                    si += pixelStride
+                }
+            }
+        }
+        slot.width = w
+        slot.height = h
+        slot.inUse = true
+        return slot
     }
 }
 
@@ -48,6 +103,8 @@ class CaptureService : Service() {
         const val ACTION_REDETECT = "redetect"
         const val ACTION_PAUSE = "pause"
         const val ACTION_RESUME = "resume"
+        private const val CAPTURE_SHORT_EDGE_MAX = 720
+
         @Volatile var isRunning = false
         @Volatile var isPaused = false
         @Volatile var isAutoStandby = false
@@ -60,10 +117,28 @@ class CaptureService : Service() {
         fun setAutoStandby(standby: Boolean) {
             instance?.applyAutoStandby(standby)
         }
+
+        /** QHD+ 등 고해상도 단말에서 DMA-BUF/GPU 부하를 줄이기 위해 짧은 변을 720p(짝수) 이하로 축소 */
+        internal fun computeCaptureSize(rawW: Int, rawH: Int): Pair<Int, Int> {
+            if (rawW <= 0 || rawH <= 0) return Pair(720, 1280)
+            val shortEdge = min(rawW, rawH)
+            if (shortEdge <= CAPTURE_SHORT_EDGE_MAX) {
+                val ew = (rawW and 1.inv()).coerceAtLeast(2)
+                val eh = (rawH and 1.inv()).coerceAtLeast(2)
+                return Pair(ew, eh)
+            }
+            val scale = CAPTURE_SHORT_EDGE_MAX.toFloat() / shortEdge.toFloat()
+            val cw = (((rawW * scale).roundToInt()) and 1.inv()).coerceAtLeast(2)
+            val ch = (((rawH * scale).roundToInt()) and 1.inv()).coerceAtLeast(2)
+            return Pair(cw, ch)
+        }
     }
 
     private val main = Handler(Looper.getMainLooper())
     private val frameLock = Any()
+    private val snapshotPool = SnapshotPool()
+    private val surfaceAttached = AtomicBoolean(false)
+
     private var workThread: HandlerThread? = null
     private var work: Handler? = null
     private val repetitionTracker = RepetitionTracker()
@@ -72,37 +147,84 @@ class CaptureService : Service() {
     private var activeCallback: MediaProjection.Callback? = null
     private var display: VirtualDisplay? = null
     private var reader: ImageReader? = null
+    private var rawDispW = 0
+    private var rawDispH = 0
     private var capW = 0
     private var capH = 0
+    @Volatile private var targetRawW = 0
+    @Volatile private var targetRawH = 0
+    private var pendingResizeRunnable: Runnable? = null
+
     private var overlay: OverlayView? = null
     private var wm: WindowManager? = null
+    private var screenRxRegistered = false
+    @Volatile private var screenInteractive = true
+    @Volatile private var lastOverlayVisible = false
+    @Volatile private var lastStatusText = ""
 
     private val keeper = FrameKeeper {
-        reader?.acquireLatestImage()?.let { ImageFrame(it) }
-    }
-    private val analyzer = FrameAnalyzer { gi ->
-        getSharedPreferences("cfg", Context.MODE_PRIVATE).edit().putString("grid", gi.serialize()).apply()
-        main.post { overlay?.grid = gi.grid }
+        val img = runCatching { reader?.acquireLatestImage() }.getOrNull() ?: return@FrameKeeper null
+        try {
+            snapshotPool.copyFromRgbaImage(img)
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { img.close() }
+        }
     }
 
-    @Volatile
-    private var sessionId = 0
-    @Volatile
-    private var searchGen = 0
-    @Volatile
-    private var tickAt = Long.MAX_VALUE
+    private val analyzer = FrameAnalyzer { gi ->
+        getSharedPreferences("cfg", Context.MODE_PRIVATE).edit().putString("grid", gi.serialize()).apply()
+        main.post {
+            overlay?.apply {
+                grid = gi.grid
+                displayWidth = rawDispW
+                displayHeight = rawDispH
+                frameWidth = capW
+                frameHeight = capH
+            }
+        }
+    }
+
+    @Volatile private var sessionId = 0
+    @Volatile private var searchGen = 0
+    @Volatile private var tickAt = Long.MAX_VALUE
     private val tick = Runnable {
         tickAt = Long.MAX_VALUE
         try {
             process()
         } catch (_: Throwable) {
-            if (!paused && !isAutoStandby) schedule(1000)
+            if (isActiveForCapture()) schedule(1000)
         }
     }
+
+    private val screenReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (!isRunning) return
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_OFF -> {
+                    screenInteractive = false
+                    stopActiveWorkAndDetachSurface()
+                }
+                Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
+                    val interactive = getSystemService(PowerManager::class.java)?.isInteractive ?: true
+                    if (interactive) {
+                        screenInteractive = true
+                        if (!paused && !isAutoStandby) {
+                            resumeCaptureSurfaceAndSchedule(180L)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun isActiveForCapture(): Boolean = isRunning && !paused && !isAutoStandby && screenInteractive
 
     /** work 스레드 전용: 다음 처리 예약(과거 시각 tickAt 무시, 중복 루프 방지) */
     private fun schedule(delayMs: Long) {
         val h = work ?: return
+        if (!isActiveForCapture()) return
         val now = SystemClock.uptimeMillis()
         val at = now + delayMs
         val cur = tickAt
@@ -115,7 +237,7 @@ class CaptureService : Service() {
     private var paused: Boolean
         get() = isPaused
         set(v) { isPaused = v }
-    private var restartable = false     // 종료 후 알림에 '시작' 버튼을 남길지
+    private var restartable = false
     private var lastBoardMs = 0L
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -130,8 +252,7 @@ class CaptureService : Service() {
             ACTION_REDETECT -> {
                 paused = false
                 isAutoStandby = false
-                searchGen++
-                FairyStockfish.stop()
+                cancelCurrentSearch()
                 repetitionTracker.reset()
                 EngineRuntime.newGameAsync()
                 clearOverlay()
@@ -139,7 +260,8 @@ class CaptureService : Service() {
                 work?.post {
                     tickAt = Long.MAX_VALUE
                     analyzer.resetAll()
-                    schedule(150)
+                    synchronized(frameLock) { setSurfaceActiveLocked(screenInteractive) }
+                    if (screenInteractive) schedule(150)
                 }
             }
             ACTION_STOP -> { restartable = true; stopSelf() }
@@ -147,36 +269,86 @@ class CaptureService : Service() {
         return START_NOT_STICKY
     }
 
+    private fun cancelCurrentSearch() {
+        searchGen++
+        EngineRuntime.cancelPendingSearches()
+        FairyStockfish.stop()
+    }
+
+    /** 대기/일시정지/화면꺼짐 시 VirtualDisplay.surface 를 분리해 SurfaceFlinger 120Hz 미러링과 CPU 웨이크업을 0 으로 차단 */
+    private fun setSurfaceActiveLocked(active: Boolean) {
+        val d = display
+        val r = reader
+        if (active) {
+            if (d != null && r != null && surfaceAttached.compareAndSet(false, true)) {
+                runCatching { d.surface = r.surface }
+            }
+        } else {
+            if (d != null && surfaceAttached.getAndSet(false)) {
+                runCatching { d.surface = null }
+            }
+            // 분리 직후 Consumer 큐에 남아있는 GraphicBuffer 즉시 모두 반환
+            if (r != null) {
+                var drained = 0
+                while (drained < 4) {
+                    val img = runCatching { r.acquireLatestImage() }.getOrNull() ?: break
+                    runCatching { img.close() }
+                    drained++
+                }
+            }
+            runCatching { keeper.close() }
+        }
+    }
+
+    private fun stopActiveWorkAndDetachSurface() {
+        cancelCurrentSearch()
+        work?.removeCallbacks(tick)
+        work?.post {
+            tickAt = Long.MAX_VALUE
+            analyzer.resetState()
+            synchronized(frameLock) { setSurfaceActiveLocked(false) }
+        }
+        clearOverlay()
+    }
+
+    private fun resumeCaptureSurfaceAndSchedule(delayMs: Long) {
+        work?.post {
+            tickAt = Long.MAX_VALUE
+            analyzer.resetState()
+            synchronized(frameLock) { setSurfaceActiveLocked(true) }
+            schedule(delayMs)
+        }
+    }
+
     private fun applyAutoStandby(standby: Boolean) {
         if (standby == isAutoStandby) return
         isAutoStandby = standby
         if (standby) {
-            searchGen++
-            FairyStockfish.stop()
-            work?.removeCallbacks(tick)
-            work?.post { tickAt = Long.MAX_VALUE; analyzer.resetState() }
-            clearOverlay()
+            stopActiveWorkAndDetachSurface()
             updateNotification()
         } else {
             updateNotification()
-            if (!paused) {
-                work?.post {
-                    tickAt = Long.MAX_VALUE
-                    analyzer.resetState()
-                    schedule(120)
-                }
+            if (!paused && screenInteractive) {
+                resumeCaptureSurfaceAndSchedule(160L)
             }
         }
     }
 
-    /** 이전 캡처 세션 리소스를 모두 정리(재시작 시 구 MediaProjection 의 onStop 이 새 세션을 죽이지 않도록 차단) */
+    private fun unregisterScreenReceiver() {
+        if (screenRxRegistered) {
+            runCatching { unregisterReceiver(screenReceiver) }
+            screenRxRegistered = false
+        }
+    }
+
+    /** 이전 캡처 세션 리소스를 안전한 순서(surface=null -> display.release -> reader.close -> projection.stop)로 정리 */
     private fun cleanupCapture() {
         isRunning = false
         isAutoStandby = false
         if (instance === this) instance = null
         sessionId++
-        searchGen++
-        FairyStockfish.stop()
+        cancelCurrentSearch()
+        unregisterScreenReceiver()
 
         val oldCb = activeCallback
         val oldProj = projection
@@ -190,11 +362,15 @@ class CaptureService : Service() {
         val oldThread = workThread
         work = null
         workThread = null
+        pendingResizeRunnable = null
         oldWork?.removeCallbacksAndMessages(null)
         oldThread?.quitSafely()
 
         val oldDisplay = display
         display = null
+        surfaceAttached.set(false)
+        // 반드시 Consumer(ImageReader)를 닫기 전에 Producer(VirtualDisplay.surface)를 먼저 분리·해제
+        runCatching { oldDisplay?.surface = null }
         runCatching { oldDisplay?.release() }
 
         synchronized(frameLock) {
@@ -208,6 +384,8 @@ class CaptureService : Service() {
 
         val oldOverlay = overlay
         overlay = null
+        lastOverlayVisible = false
+        lastStatusText = ""
         if (oldOverlay != null) {
             main.post { runCatching { wm?.removeView(oldOverlay) } }
         }
@@ -221,11 +399,7 @@ class CaptureService : Service() {
     private fun pause() {
         if (paused) return
         paused = true
-        searchGen++
-        FairyStockfish.stop()
-        work?.removeCallbacks(tick)
-        work?.post { tickAt = Long.MAX_VALUE; analyzer.resetState() }
-        clearOverlay()
+        stopActiveWorkAndDetachSurface()
         updateNotification()
     }
 
@@ -233,13 +407,8 @@ class CaptureService : Service() {
         if (!paused) return
         paused = false
         updateNotification()
-        // 일시정지 중에도 keeper.drain() 이 최신 화면을 유지하므로 바로 다시 분석 시작
-        if (!isAutoStandby) {
-            work?.post {
-                tickAt = Long.MAX_VALUE
-                analyzer.resetState()
-                schedule(150)
-            }
+        if (!isAutoStandby && screenInteractive) {
+            resumeCaptureSurfaceAndSchedule(160L)
         }
     }
 
@@ -304,59 +473,99 @@ class CaptureService : Service() {
     }
 
     private fun createReader(w: Int, h: Int, handler: Handler): ImageReader {
-        val r = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 4)
+        // maxImages = 2 로 DMA-BUF 상주 메모리를 절반 이하로 축소 (즉시 close 되는 구조)
+        val r = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
         r.setOnImageAvailableListener({
-            if (paused || isAutoStandby) {
-                synchronized(frameLock) { keeper.drain() }
+            if (isActiveForCapture()) {
+                schedule(340)
             } else {
-                schedule(320)
+                // 비활성 상태에서는 surface 가 분리돼야 하지만, 경계 시점 프레임이 도착했다면 즉시 반환
+                val img = runCatching { r.acquireLatestImage() }.getOrNull()
+                runCatching { img?.close() }
             }
         }, handler)
         return r
     }
 
-    private fun resizeCapture(newW: Int, newH: Int, mySession: Int) {
-        if (mySession != sessionId || newW <= 0 || newH <= 0 || (newW == capW && newH == capH)) return
+    /** 연속된 onCapturedContentResize 이벤트를 250ms 디바운스하고, surface=null 이후 안전하게 재생성 */
+    private fun resizeCapture(newRawW: Int, newRawH: Int, mySession: Int) {
+        if (mySession != sessionId || newRawW <= 0 || newRawH <= 0) return
         val h = work ?: return
-        val d = display ?: return
-        h.post {
-            if (mySession != sessionId) return@post
+        targetRawW = newRawW
+        targetRawH = newRawH
+        pendingResizeRunnable?.let { h.removeCallbacks(it) }
+        val r = Runnable {
+            pendingResizeRunnable = null
+            if (mySession != sessionId) return@Runnable
+            val d = display ?: return@Runnable
+            val rw = targetRawW
+            val rh = targetRawH
+            val (nw, nh) = computeCaptureSize(rw, rh)
+            if (rw <= 0 || rh <= 0 || (rw == rawDispW && rh == rawDispH && nw == capW && nh == capH)) {
+                return@Runnable
+            }
             synchronized(frameLock) {
-                keeper.close()
+                val wasAttached = surfaceAttached.getAndSet(false)
+                // 반드시 Surface 먼저 분리 -> Reader 닫기 -> 새 Reader 생성 -> resize -> 재연결
+                runCatching { d.surface = null }
+                runCatching { keeper.close() }
                 runCatching { reader?.setOnImageAvailableListener(null, null) }
                 runCatching { reader?.close() }
-                val nr = createReader(newW, newH, h)
+
+                val nr = createReader(nw, nh, h)
                 reader = nr
-                capW = newW; capH = newH
+                rawDispW = rw; rawDispH = rh
+                capW = nw; capH = nh
+                runCatching {
+                    d.resize(nw, nh, resources.displayMetrics.densityDpi)
+                }
+                if (wasAttached && isActiveForCapture()) {
+                    surfaceAttached.set(true)
+                    runCatching { d.surface = nr.surface }
+                }
                 main.post {
                     if (mySession == sessionId) {
-                        overlay?.frameWidth = newW
-                        overlay?.frameHeight = newH
+                        overlay?.apply {
+                            displayWidth = rw
+                            displayHeight = rh
+                            frameWidth = nw
+                            frameHeight = nh
+                        }
                     }
-                }
-                runCatching {
-                    d.resize(newW, newH, resources.displayMetrics.densityDpi)
-                    d.surface = nr.surface
                 }
                 analyzer.resetAll()
             }
-            if (!paused && !isAutoStandby) schedule(300)
+            if (isActiveForCapture()) schedule(300)
         }
+        pendingResizeRunnable = r
+        h.postDelayed(r, 250L)
     }
 
     private fun start(intent: Intent) {
-        // 기존 세션이 살아 있을 때(예: 최근 앱에서 닫고 다시 '시작'을 누른 경우) 먼저 깨끗이 정리
         cleanupCapture()
         val mySession = sessionId
         instance = this
         isRunning = true
         isAutoStandby = false
+        screenInteractive = getSystemService(PowerManager::class.java)?.isInteractive ?: true
 
         paused = false; restartable = false
         getSystemService(NotificationManager::class.java).cancel(NOTI_IDLE)
         startForeground(NOTI_RUN, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
 
-        val ht = HandlerThread("janggi-work").also { it.start() }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_USER_PRESENT)
+        }
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(screenReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            registerReceiver(screenReceiver, filter)
+        }
+        screenRxRegistered = true
+
+        val ht = HandlerThread("janggi-work", Process.THREAD_PRIORITY_BACKGROUND).also { it.start() }
         val h = Handler(ht.looper)
         workThread = ht
         work = h
@@ -392,29 +601,37 @@ class CaptureService : Service() {
         mp.registerCallback(cb, main)
 
         val b = getSystemService(WindowManager::class.java).currentWindowMetrics.bounds
-        val w = b.width(); val hPx = b.height()
-        capW = w; capH = hPx
-        val r = createReader(w, hPx, h)
+        val rw = b.width(); val rh = b.height()
+        val (cw, ch) = computeCaptureSize(rw, rh)
+        rawDispW = rw; rawDispH = rh
+        targetRawW = rw; targetRawH = rh
+        capW = cw; capH = ch
+        val r = createReader(cw, ch, h)
         synchronized(frameLock) { reader = r }
+        val initSurface = if (screenInteractive) r.surface else null
         display = try {
             mp.createVirtualDisplay(
-                "janggi", w, hPx, resources.displayMetrics.densityDpi,
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, r.surface, null, null
-            )
+                "janggi", cw, ch, resources.displayMetrics.densityDpi,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, initSurface, null, null
+            ).also {
+                surfaceAttached.set(initSurface != null)
+            }
         } catch (_: Throwable) {
             restartable = true
             return stopSelf()
         }
 
         val prefs = getSharedPreferences("cfg", Context.MODE_PRIVATE)
-        analyzer.info = prefs.getString("grid", null)?.let { GridInfo.parse(it) }?.takeIf { it.w == w && it.h == hPx }
+        analyzer.info = prefs.getString("grid", null)?.let { GridInfo.parse(it) }?.takeIf { it.w == cw && it.h == ch }
         wm = getSystemService(WindowManager::class.java)
         main.post {
             if (mySession != sessionId) return@post
             val v = OverlayView(this)
             v.grid = analyzer.info?.grid
-            v.frameWidth = w
-            v.frameHeight = hPx
+            v.displayWidth = rw
+            v.displayHeight = rh
+            v.frameWidth = cw
+            v.frameHeight = ch
             v.visibility = View.GONE
             val lp = WindowManager.LayoutParams(
                 WindowManager.LayoutParams.MATCH_PARENT,
@@ -427,37 +644,48 @@ class CaptureService : Service() {
                 PixelFormat.TRANSLUCENT
             )
             lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
-            wm!!.addView(v, lp)
-            overlay = v
+            if (runCatching { wm?.addView(v, lp) }.isSuccess) {
+                overlay = v
+            }
         }
 
         GameWatchService.onCaptureStarted()
 
         EngineRuntime.ensureInitialized(this) {
-            if (mySession == sessionId && !paused && !isAutoStandby) {
+            if (mySession == sessionId && isActiveForCapture()) {
                 work?.post { schedule(120) }
             }
         }
     }
 
-    private fun setStatus(s: String) = main.post {
-        if (paused || isAutoStandby) return@post
-        overlay?.apply { status = s; state = null; visibility = View.VISIBLE; invalidate() }
+    private fun setStatus(s: String) {
+        if (!isActiveForCapture()) return
+        if (lastOverlayVisible && lastStatusText == s) return
+        lastOverlayVisible = true
+        lastStatusText = s
+        main.post {
+            if (!isActiveForCapture()) return@post
+            overlay?.apply { status = s; state = null; visibility = View.VISIBLE; invalidate() }
+        }
     }
 
-    /** 오버레이의 모든 후보수·배너 제거 */
-    private fun clearOverlay() = main.post {
-        overlay?.apply { status = ""; state = null; visibility = View.GONE; invalidate() }
+    /** 오버레이의 모든 후보수·배너 제거 (이미 숨김 상태면 invalidate 생략) */
+    private fun clearOverlay() {
+        if (!lastOverlayVisible && lastStatusText.isEmpty()) return
+        lastOverlayVisible = false
+        lastStatusText = ""
+        main.post {
+            overlay?.apply { status = ""; state = null; visibility = View.GONE; invalidate() }
+        }
     }
 
     /** 장기판이 아닌 화면: 후보수 제거 + 진행 중 수읽기 취소 */
     private fun notBoard() {
-        searchGen++
-        FairyStockfish.stop()
+        cancelCurrentSearch()
+        analyzer.clearTurnLock()
         clearOverlay()
         val now = System.currentTimeMillis()
         if (lastBoardMs != 0L && now - lastBoardMs > 90_000L) {
-            // 오래 장기판을 떠났다면 새 대국으로 간주
             repetitionTracker.reset()
             EngineRuntime.newGameAsync()
             lastBoardMs = 0L
@@ -465,7 +693,7 @@ class CaptureService : Service() {
     }
 
     private fun process() {
-        if (paused || isAutoStandby || !EngineRuntime.initialized) return
+        if (!isActiveForCapture() || !EngineRuntime.initialized) return
         val result: FrameAnalyzer.Result? = synchronized(frameLock) {
             val frame = keeper.latest() ?: return@synchronized null
             try {
@@ -474,9 +702,8 @@ class CaptureService : Service() {
                 FrameAnalyzer.Result.Transient
             }
         }
-        if (paused || isAutoStandby) return
+        if (!isActiveForCapture()) return
         if (result == null) {
-            // 아직 첫 화면 프레임이 오지 않았으면 잠시 뒤 재확인 (VirtualDisplay.surface 를 건드리지 않음)
             schedule(500)
             return
         }
@@ -486,9 +713,8 @@ class CaptureService : Service() {
             is FrameAnalyzer.Result.Pending -> {
                 lastBoardMs = System.currentTimeMillis()
                 if (result.boardChanged) {
-                    // 착수 직후: 기존 추천 화살표를 즉시 지워 새 광원 판별을 방해하지 않게 함
-                    searchGen++
-                    FairyStockfish.stop()
+                    cancelCurrentSearch()
+                    analyzer.clearTurnLock()
                     clearOverlay()
                 }
                 schedule(340)
@@ -499,20 +725,19 @@ class CaptureService : Service() {
                 GameWatchService.onBoardConfirmedInCapture()
                 val board = result.board
                 val mine = result.bottom
-                // 양쪽 수를 모두 반복 금지 히스토리에 반영
                 val snap = repetitionTracker.observe(board, mine, mine, result.turn)
                 val pos = Position(board, mine)
-                // 상대 차례(내 말에 광원이 있거나 상대 궁 장군 또는 상대 선공)에는 수읽기를 하지 않고 오버레이 제거
+                // 상대 차례에는 0% CPU로 대기(오버레이 제거, 발열/쓰로틀링 방지로 내 차례 터보 깊이 극대화)
                 if (result.turn != mine) {
-                    searchGen++
-                    FairyStockfish.stop()
+                    cancelCurrentSearch()
+                    analyzer.clearTurnLock()
                     clearOverlay()
                     return
                 }
-                val noteParts = ArrayList<String>(2)
+                val noteParts = ArrayList<String>(3)
                 if (MoveGen.isInCheck(pos, mine)) noteParts.add("장군 방어")
                 if (snap.bannedUciMoves.isNotEmpty()) noteParts.add("반복수 자동제외 ${snap.bannedUciMoves.size}수")
-                recommend(board, mine, snap, noteParts.joinToString(" · "))
+                recommend(board.copyOf(), mine, snap, noteParts.joinToString(" · "))
             }
         }
     }
@@ -521,46 +746,110 @@ class CaptureService : Service() {
         board: IntArray,
         side: Int,
         snap: RepetitionTracker.StateSnapshot,
-        note: String
+        baseNote: String
     ) {
         val gen = ++searchGen
         FairyStockfish.stop()
-        setStatus(if (MoveGen.isInCheck(Position(board, side), side)) "장군 방어 수읽기 중..." else "초고수 수읽기 중...")
-        // 무한 수읽기(Hang) 방지 워치독: 8초 이상 걸리면 네이티브 탐색 강제 중단
+        val pos = Position(board, side)
+        val inCheck = MoveGen.isInCheck(pos, side)
+        setStatus(if (inCheck) "장군 방어 수읽기 중..." else "초고수 수읽기 중...")
+        // 3단계 전체 마스터 워치독: 7.2초 상한(무한 탐색 Hang 원천 차단)
         val watchdog = Runnable {
             if (gen == searchGen) FairyStockfish.stop()
         }
-        main.postDelayed(watchdog, 8000L)
-        EngineRuntime.run {
-            try {
-                if (gen != searchGen || paused || isAutoStandby) return@run
-                val topMoves = EngineRuntime.engine.searchTopMoves(
-                    position = Position(board.copyOf(), side),
-                    side = side,
-                    timeMs = 2500L,
-                    topK = 2,
-                    anchorFen = snap.anchorFen,
-                    uciHistory = snap.uciHistory,
-                    bannedUciMoves = snap.bannedUciMoves
-                )
-                if (gen != searchGen || paused || isAutoStandby) return@run
-                if (topMoves.isEmpty()) {
-                    val inCheck = MoveGen.isInCheck(Position(board, side), side)
-                    setStatus(if (inCheck) "외통 (장군을 피할 수 없습니다)" else "둘 수 있는 합법수가 없습니다")
-                    return@run
-                }
+        main.postDelayed(watchdog, 7_200L)
 
-                val visuals = EngineRuntime.buildVisuals(board, topMoves)
+        EngineRuntime.submitSearch {
+            fun isCurrent(): Boolean = gen == searchGen && isActiveForCapture()
+            fun publish(moves: List<CandidateMove>, stageTag: String, suffix: String) {
+                val fullNote = listOf(baseNote, suffix).filter { it.isNotEmpty() }.joinToString(" · ")
+                val visuals = EngineRuntime.buildVisuals(board, moves, stageTag)
+                work?.post {
+                    if (isCurrent()) analyzer.lockTurnForBoard(board, side)
+                }
                 main.post {
-                    if (paused || isAutoStandby || gen != searchGen) return@post
+                    if (!isCurrent()) return@post
+                    lastOverlayVisible = true
+                    lastStatusText = ""
                     overlay?.apply {
-                        state = OverlayState(visuals, note)
+                        state = OverlayState(visuals, fullNote)
                         visibility = View.VISIBLE
                         invalidate()
                     }
                 }
+            }
+
+            try {
+                if (!isCurrent()) return@submitSearch
+                val legalCount = MoveGen.legalMoves(Position(board.copyOf(), side), side).size
+
+                // Stage 1 (700ms): 빠른 1차 표시 (MultiPV=2)
+                val moves1 = EngineRuntime.engine.searchTopMoves(
+                    position = Position(board.copyOf(), side),
+                    side = side,
+                    timeMs = 700L,
+                    topK = 2,
+                    anchorFen = snap.anchorFen,
+                    uciHistory = snap.uciHistory,
+                    bannedUciMoves = snap.bannedUciMoves,
+                    fastSeedOnly = true
+                )
+                if (!isCurrent()) return@submitSearch
+                if (moves1.isEmpty()) {
+                    setStatus(if (inCheck) "외통 (장군을 피할 수 없습니다)" else "둘 수 있는 합법수가 없습니다")
+                    return@submitSearch
+                }
+                val top1Mate = moves1[0].mateIn
+                val stopAfterStage1 = legalCount <= 1 || (top1Mate != null && top1Mate in 1..3)
+                publish(moves1, if (stopAfterStage1) "최종" else "1차", if (stopAfterStage1) "" else "심층분석중")
+                if (stopAfterStage1) return@submitSearch
+
+                // Stage 2 (2,300ms): Split-Beam MultiPV=1 (1순위 72% + 2순위 28%, 핫 TT 공유)
+                val moves2 = EngineRuntime.engine.searchTopMoves(
+                    position = Position(board.copyOf(), side),
+                    side = side,
+                    timeMs = 2_300L,
+                    topK = 2,
+                    anchorFen = snap.anchorFen,
+                    uciHistory = snap.uciHistory,
+                    bannedUciMoves = snap.bannedUciMoves,
+                    fastSeedOnly = false
+                )
+                if (!isCurrent()) return@submitSearch
+                val base2 = if (moves2.isNotEmpty()) moves2 else moves1
+                val top2 = base2[0]
+                val gap = if (base2.size >= 2) top2.scoreCp - base2[1].scoreCp else 999
+                val skipStage3 = top2.mateIn != null ||
+                    top2.proGames >= 15 ||
+                    (top2.move == moves1[0].move && top2.depth >= 19 && gap >= 120)
+                if (skipStage3) {
+                    publish(base2, "최종", "")
+                    return@submitSearch
+                }
+                publish(base2, "심층", "초심층검증중")
+
+                // Stage 3 (2,500ms): 순수 단일빔 MultiPV=1 초심층 재검증 (핫 TT 활용)
+                val best3 = EngineRuntime.engine.searchSingleBest(
+                    position = Position(board.copyOf(), side),
+                    side = side,
+                    timeMs = 2_500L,
+                    anchorFen = snap.anchorFen,
+                    uciHistory = snap.uciHistory,
+                    bannedUciMoves = snap.bannedUciMoves
+                )
+                if (!isCurrent()) return@submitSearch
+                val finalMoves = if (best3 != null) {
+                    if (best3.move == base2[0].move) {
+                        listOfNotNull(best3.copy(rank = 1), base2.getOrNull(1))
+                    } else {
+                        listOf(best3.copy(rank = 1), base2[0].copy(rank = 2))
+                    }
+                } else {
+                    base2
+                }
+                publish(finalMoves, "최종", "")
             } catch (_: Throwable) {
-                if (gen == searchGen && !paused && !isAutoStandby) {
+                if (isCurrent()) {
                     work?.post { analyzer.resetState(); schedule(500) }
                 }
             } finally {

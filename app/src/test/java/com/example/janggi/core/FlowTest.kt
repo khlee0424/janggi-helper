@@ -246,4 +246,79 @@ class FlowTest {
         val rOppTurn = a.analyze(hanMoved) as FrameAnalyzer.Result.Stable
         assertEquals("Glow on HAN piece must mean CHO turn", CHO, rOppTurn.turn)
     }
+
+    @Test fun gamePackageDetectorMatchesKoreanAndEnglishJanggiApps() {
+        assertTrue(GamePackageDetector.isLikelyJanggiApp("com.example.kakaogame", "카카오장기"))
+        assertTrue(GamePackageDetector.isLikelyJanggiApp("com.nhn.game", "한게임 신장기"))
+        assertTrue(GamePackageDetector.isLikelyJanggiApp("com.kakaogames.janggi", "게임"))
+        assertTrue(GamePackageDetector.isLikelyJanggiApp("com.game.jangki", "Board"))
+        assertFalse(GamePackageDetector.isLikelyJanggiApp("com.example.janggi", "장기 추천 (연습용)"))
+        assertFalse(GamePackageDetector.isLikelyJanggiApp("com.kakao.talk", "카카오톡"))
+        assertFalse(GamePackageDetector.isLikelyJanggiApp("com.sec.android.app.launcher", "One UI 홈"))
+    }
+
+    @Test fun foregroundTrackerIgnoresSelfOverlaySystemUiAndImeWithoutFlicker() {
+        val t = ForegroundGameTracker("com.example.janggi").apply {
+            homePackages = setOf("com.sec.android.app.launcher")
+            imePackages = setOf("com.samsung.android.honeyboard")
+            autoDetectedJanggi = setOf("com.example.kakaogame")
+        }
+
+        assertEquals(MonitorMode.ACTIVE_GAME, t.onWindowEvent("com.example.kakaogame", "com.example.kakaogame.Main"))
+        // 오버레이, 시스템 UI, 키보드 이벤트는 게임을 떠난 것으로 취급하지 않아야 함
+        assertEquals(MonitorMode.ACTIVE_GAME, t.onWindowEvent("com.example.janggi", "com.example.janggi.OverlayView"))
+        assertEquals(MonitorMode.ACTIVE_GAME, t.onWindowEvent("com.example.janggi", null))
+        assertEquals(MonitorMode.ACTIVE_GAME, t.onWindowEvent("com.android.systemui", "VolumeDialog"))
+        assertEquals(MonitorMode.ACTIVE_GAME, t.onWindowEvent("com.samsung.android.honeyboard", "Keyboard"))
+        assertEquals("com.example.kakaogame", t.currentAppPkg)
+
+        // 화면 꺼짐 → INACTIVE, 켜짐 → 다시 ACTIVE_GAME 복귀
+        assertEquals(MonitorMode.INACTIVE, t.onScreenInteractive(false))
+        assertEquals(MonitorMode.ACTIVE_GAME, t.onScreenInteractive(true))
+
+        // 내 앱 UI 열기, 홈 런처, 카카오톡 이동 → 즉시 INACTIVE
+        assertEquals(MonitorMode.INACTIVE, t.onWindowEvent("com.example.janggi", "com.example.janggi.MainActivity"))
+        assertEquals(MonitorMode.ACTIVE_GAME, t.onWindowEvent("com.example.kakaogame", "Game"))
+        assertEquals(MonitorMode.INACTIVE, t.onWindowEvent("com.sec.android.app.launcher", "Launcher"))
+        assertEquals(MonitorMode.ACTIVE_GAME, t.onWindowEvent("com.example.kakaogame", "Game"))
+        assertEquals(MonitorMode.INACTIVE, t.onWindowEvent("com.kakao.talk", "Chat"))
+    }
+
+    @Test fun unknownPackageAutoLearnPromotesOnConfirmedBoard() {
+        val t = ForegroundGameTracker("com.example.janggi").apply {
+            homePackages = setOf("com.sec.android.app.launcher")
+            autoLearnUnknownApps = true
+        }
+
+        // 시스템·런처·스토어는 탐색 대상이 아님
+        assertEquals(MonitorMode.INACTIVE, t.onWindowEvent("com.sec.android.app.launcher", "Home"))
+        assertEquals(MonitorMode.INACTIVE, t.onWindowEvent("com.android.settings", "Settings"))
+        assertEquals(MonitorMode.INACTIVE, t.onWindowEvent("com.android.vending", "Play"))
+
+        // 키워드 없는 신규 게임 앱은 PROBE_UNKNOWN으로 1회 탐색 후 장기판 확인 시 ACTIVE_GAME으로 자동 승격
+        assertEquals(MonitorMode.PROBE_UNKNOWN, t.onWindowEvent("com.mystery.boardapp", "Activity"))
+        assertTrue(t.onBoardConfirmedInCurrentApp())
+        assertTrue("com.mystery.boardapp" in t.learnedPackages)
+        assertEquals(MonitorMode.ACTIVE_GAME, t.currentMode())
+        assertFalse(t.onBoardConfirmedInCurrentApp())
+
+        // 다른 앱을 다녀온 뒤에는 즉시 ACTIVE_GAME으로 활성화
+        assertEquals(MonitorMode.INACTIVE, t.onWindowEvent("com.sec.android.app.launcher", "Home"))
+        assertEquals(MonitorMode.ACTIVE_GAME, t.onWindowEvent("com.mystery.boardapp", "Activity"))
+    }
+
+    @Test fun explicitExclusionDisablesAutoDetectedPackage() {
+        val t = ForegroundGameTracker("com.example.janggi").apply {
+            autoDetectedJanggi = setOf("com.nhn.janggi")
+            explicitExcluded = setOf("com.nhn.janggi")
+            autoLearnUnknownApps = true
+        }
+
+        assertEquals(MonitorMode.INACTIVE, t.onWindowEvent("com.nhn.janggi", "Game"))
+        assertFalse(t.onBoardConfirmedInCurrentApp())
+        assertFalse("com.nhn.janggi" in t.effectiveTargets())
+        t.registerRuntimeLabel("com.nhn.janggi", "한게임 신장기")
+        assertEquals(MonitorMode.INACTIVE, t.currentMode())
+    }
 }
+

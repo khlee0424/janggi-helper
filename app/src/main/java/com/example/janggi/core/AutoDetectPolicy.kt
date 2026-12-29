@@ -1,6 +1,16 @@
 package com.example.janggi.core
 
-/** 자동 인식 서비스의 현재 감시 모드 */
+const val USAGE_EVENT_RESUMED = 1   // UsageEvents.Event.ACTIVITY_RESUMED
+const val USAGE_EVENT_STOPPED = 23  // UsageEvents.Event.ACTIVITY_STOPPED
+
+data class UsageEventRecord(
+    val packageName: String,
+    val className: String?,
+    val eventType: Int,
+    val timeStamp: Long
+)
+
+/** 자동 감지 서비스의 현재 감시 모드 */
 enum class MonitorMode {
     INACTIVE,
     ACTIVE_GAME,
@@ -35,9 +45,9 @@ object GamePackageDetector {
         "com.kakao.talk"
     )
 
+    // StartActivity는 투명 트램펄린이므로 제외해 게임 위에서 호출돼도 currentAppPkg가 유지되도록 한다.
     private val SELF_UI_CLASSES = setOf(
-        "com.example.janggi.MainActivity",
-        "com.example.janggi.StartActivity"
+        "com.example.janggi.MainActivity"
     )
 
     fun isLikelyJanggiApp(
@@ -61,7 +71,7 @@ object GamePackageDetector {
     }
 
     /**
-     * 오버레이 뷰 갱신, 키보드(IME), 볼륨·상단 알림 등 일시적 이벤트가
+     * 오버레이 뷰 갱신, 투명 StartActivity, 키보드(IME), 볼륨·상단 알림 등 일시적 이벤트가
      * 현재 실행 중인 게임을 떠난 것으로 오판되지 않도록 필터링한다.
      */
     fun isTransientOverlayEvent(
@@ -82,8 +92,8 @@ object GamePackageDetector {
 }
 
 /**
- * 전면 앱 패키지·화면 켜짐 상태·자동/수동 선택 목록을 조합해
- * 자동 캡처를 켤지(ACTIVE_GAME), 탐색할지(PROBE_UNKNOWN), 완전히 쉴지(INACTIVE) 판정한다.
+ * 전면 앱 패키지·액티비티 생명주기·화면 켜짐 상태·자동/수동 선택 목록을 조합해
+ * 자동 인식을 켤지(ACTIVE_GAME), 탐색할지(PROBE_UNKNOWN), 대기할지(INACTIVE) 판정한다.
  */
 class ForegroundGameTracker(
     val selfPackage: String = "com.example.janggi"
@@ -98,6 +108,8 @@ class ForegroundGameTracker(
     var alwaysAllApps: Boolean = false
 
     var currentAppPkg: String? = null
+        private set
+    var currentAppClass: String? = null
         private set
     var isScreenInteractive: Boolean = true
         private set
@@ -124,6 +136,29 @@ class ForegroundGameTracker(
             return currentMode()
         }
         currentAppPkg = pkg
+        currentAppClass = className
+        return currentMode()
+    }
+
+    fun onActivityStopped(pkg: String?, className: String?): MonitorMode {
+        if (!pkg.isNullOrBlank() && pkg == currentAppPkg) {
+            if (!GamePackageDetector.isTransientOverlayEvent(pkg, className, selfPackage, imePackages)) {
+                if (currentAppClass == null || className == null || className == currentAppClass) {
+                    currentAppPkg = null
+                    currentAppClass = null
+                }
+            }
+        }
+        return currentMode()
+    }
+
+    fun processUsageEvents(events: Iterable<UsageEventRecord>): MonitorMode {
+        for (e in events) {
+            when (e.eventType) {
+                USAGE_EVENT_RESUMED -> onWindowEvent(e.packageName, e.className)
+                USAGE_EVENT_STOPPED -> onActivityStopped(e.packageName, e.className)
+            }
+        }
         return currentMode()
     }
 

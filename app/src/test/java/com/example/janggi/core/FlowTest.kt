@@ -320,5 +320,49 @@ class FlowTest {
         t.registerRuntimeLabel("com.nhn.janggi", "한게임 신장기")
         assertEquals(MonitorMode.INACTIVE, t.currentMode())
     }
+
+    @Test fun usageEventsKeepGameAcrossStartActivityAndInternalTransitions() {
+        val t = ForegroundGameTracker("com.example.janggi").apply {
+            homePackages = setOf("com.sec.android.app.launcher")
+            autoDetectedJanggi = setOf("com.example.kakaogame")
+        }
+
+        // 게임 진입 -> 투명 StartActivity 표시/종료 -> 여전히 ACTIVE_GAME 유지
+        assertEquals(
+            MonitorMode.ACTIVE_GAME,
+            t.processUsageEvents(
+                listOf(
+                    UsageEventRecord("com.example.kakaogame", "LobbyActivity", USAGE_EVENT_RESUMED, 100L),
+                    UsageEventRecord("com.example.janggi", "com.example.janggi.StartActivity", USAGE_EVENT_RESUMED, 200L),
+                    UsageEventRecord("com.example.janggi", "com.example.janggi.StartActivity", USAGE_EVENT_STOPPED, 300L)
+                )
+            )
+        )
+        assertEquals("com.example.kakaogame", t.currentAppPkg)
+
+        // 내부 화면 전환(MatchActivity RESUMED 후 LobbyActivity STOPPED) -> ACTIVE_GAME 유지
+        assertEquals(
+            MonitorMode.ACTIVE_GAME,
+            t.processUsageEvents(
+                listOf(
+                    UsageEventRecord("com.example.kakaogame", "MatchActivity", USAGE_EVENT_RESUMED, 400L),
+                    UsageEventRecord("com.example.kakaogame", "LobbyActivity", USAGE_EVENT_STOPPED, 450L)
+                )
+            )
+        )
+        assertEquals("MatchActivity", t.currentAppClass)
+
+        // 현재 MatchActivity 자체가 STOPPED(홈 이동/강제종료 등) -> 즉시 INACTIVE
+        assertEquals(
+            MonitorMode.INACTIVE,
+            t.processUsageEvents(
+                listOf(
+                    UsageEventRecord("com.example.kakaogame", "MatchActivity", USAGE_EVENT_STOPPED, 500L)
+                )
+            )
+        )
+        assertNull(t.currentAppPkg)
+    }
 }
+
 

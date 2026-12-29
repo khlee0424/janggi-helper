@@ -50,9 +50,16 @@ class CaptureService : Service() {
         const val ACTION_RESUME = "resume"
         @Volatile var isRunning = false
         @Volatile var isPaused = false
+        @Volatile var isAutoStandby = false
+            private set
+        @Volatile private var instance: CaptureService? = null
         private const val NOTI_RUN = 1
         private const val NOTI_IDLE = 2
         private const val CH = "janggi"
+
+        fun setAutoStandby(standby: Boolean) {
+            instance?.applyAutoStandby(standby)
+        }
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -89,7 +96,7 @@ class CaptureService : Service() {
         try {
             process()
         } catch (_: Throwable) {
-            if (!paused) schedule(1000)
+            if (!paused && !isAutoStandby) schedule(1000)
         }
     }
 
@@ -122,6 +129,7 @@ class CaptureService : Service() {
             ACTION_RESUME -> resume()
             ACTION_REDETECT -> {
                 paused = false
+                isAutoStandby = false
                 searchGen++
                 FairyStockfish.stop()
                 repetitionTracker.reset()
@@ -139,9 +147,33 @@ class CaptureService : Service() {
         return START_NOT_STICKY
     }
 
+    private fun applyAutoStandby(standby: Boolean) {
+        if (standby == isAutoStandby) return
+        isAutoStandby = standby
+        if (standby) {
+            searchGen++
+            FairyStockfish.stop()
+            work?.removeCallbacks(tick)
+            work?.post { tickAt = Long.MAX_VALUE; analyzer.resetState() }
+            clearOverlay()
+            updateNotification()
+        } else {
+            updateNotification()
+            if (!paused) {
+                work?.post {
+                    tickAt = Long.MAX_VALUE
+                    analyzer.resetState()
+                    schedule(120)
+                }
+            }
+        }
+    }
+
     /** 이전 캡처 세션 리소스를 모두 정리(재시작 시 구 MediaProjection 의 onStop 이 새 세션을 죽이지 않도록 차단) */
     private fun cleanupCapture() {
         isRunning = false
+        isAutoStandby = false
+        if (instance === this) instance = null
         sessionId++
         searchGen++
         FairyStockfish.stop()
@@ -202,15 +234,20 @@ class CaptureService : Service() {
         paused = false
         updateNotification()
         // 일시정지 중에도 keeper.drain() 이 최신 화면을 유지하므로 바로 다시 분석 시작
-        work?.post {
-            tickAt = Long.MAX_VALUE
-            analyzer.resetState()
-            schedule(150)
+        if (!isAutoStandby) {
+            work?.post {
+                tickAt = Long.MAX_VALUE
+                analyzer.resetState()
+                schedule(150)
+            }
         }
     }
 
     private fun updateNotification() {
-        getSystemService(NotificationManager::class.java).notify(NOTI_RUN, notification())
+        if (projection == null) return
+        runCatching {
+            getSystemService(NotificationManager::class.java).notify(NOTI_RUN, notification())
+        }
     }
 
     private fun ensureChannel() {
@@ -218,15 +255,23 @@ class CaptureService : Service() {
             .createNotificationChannel(NotificationChannel(CH, "장기 추천", NotificationManager.IMPORTANCE_LOW))
     }
 
-    /** 실행 중/일시정지 상태의 알림. 왼쪽 버튼 = 일시정지 ↔ 시작(재개) 토글, 오른쪽 = 종료 */
+    /** 실행 중/일시정지/자동대기 상태의 알림. 왼쪽 버튼 = 일시정지 ↔ 시작(재개) 토글, 오른쪽 = 종료 */
     private fun notification(): Notification {
         ensureChannel()
         fun pi(a: String) = PendingIntent.getService(
             this, a.hashCode(), Intent(this, CaptureService::class.java).setAction(a),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val title = if (paused) "장기 추천 일시정지됨" else "장기 추천 실행 중 (수동 캡처)"
-        val text = if (paused) "왼쪽 '시작'을 누르면 다시 추천합니다" else "장기판이 보일 때만 1순위 빨간색 · 2순위 주황색으로 추천합니다"
+        val title = when {
+            paused -> "장기 추천 일시정지됨"
+            isAutoStandby -> "장기 추천 자동 대기 중"
+            else -> "장기 추천 실행 중"
+        }
+        val text = when {
+            paused -> "왼쪽 '시작'을 누르면 다시 추천합니다"
+            isAutoStandby -> "장기 게임으로 전환하면 허용창 없이 즉시 재개합니다"
+            else -> "장기판이 보일 때만 1순위 빨간색 · 2순위 주황색으로 추천합니다"
+        }
         val b = Notification.Builder(this, CH)
             .setSmallIcon(android.R.drawable.ic_menu_view)
             .setContentTitle(title)
@@ -240,7 +285,7 @@ class CaptureService : Service() {
         return b.build()
     }
 
-    /** 종료 후 남기는 알림: 앱을 열지 않고도 '시작'으로 다시 시작 (화면 캡처 허용창만 표시) */
+    /** 종료 후 남기는 알림: 앱을 열지 않고도 '시작'으로 다시 시작 (전체 화면 캡처 허용창만 표시) */
     private fun postIdleNotification() {
         ensureChannel()
         val pi = PendingIntent.getActivity(
@@ -261,7 +306,7 @@ class CaptureService : Service() {
     private fun createReader(w: Int, h: Int, handler: Handler): ImageReader {
         val r = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 4)
         r.setOnImageAvailableListener({
-            if (paused) {
+            if (paused || isAutoStandby) {
                 synchronized(frameLock) { keeper.drain() }
             } else {
                 schedule(320)
@@ -295,7 +340,7 @@ class CaptureService : Service() {
                 }
                 analyzer.resetAll()
             }
-            schedule(300)
+            if (!paused && !isAutoStandby) schedule(300)
         }
     }
 
@@ -303,7 +348,9 @@ class CaptureService : Service() {
         // 기존 세션이 살아 있을 때(예: 최근 앱에서 닫고 다시 '시작'을 누른 경우) 먼저 깨끗이 정리
         cleanupCapture()
         val mySession = sessionId
+        instance = this
         isRunning = true
+        isAutoStandby = false
 
         paused = false; restartable = false
         getSystemService(NotificationManager::class.java).cancel(NOTI_IDLE)
@@ -384,15 +431,17 @@ class CaptureService : Service() {
             overlay = v
         }
 
+        GameWatchService.onCaptureStarted()
+
         EngineRuntime.ensureInitialized(this) {
-            if (mySession == sessionId) {
+            if (mySession == sessionId && !paused && !isAutoStandby) {
                 work?.post { schedule(120) }
             }
         }
     }
 
     private fun setStatus(s: String) = main.post {
-        if (paused) return@post
+        if (paused || isAutoStandby) return@post
         overlay?.apply { status = s; state = null; visibility = View.VISIBLE; invalidate() }
     }
 
@@ -416,7 +465,7 @@ class CaptureService : Service() {
     }
 
     private fun process() {
-        if (paused || !EngineRuntime.initialized) return
+        if (paused || isAutoStandby || !EngineRuntime.initialized) return
         val result: FrameAnalyzer.Result? = synchronized(frameLock) {
             val frame = keeper.latest() ?: return@synchronized null
             try {
@@ -425,7 +474,7 @@ class CaptureService : Service() {
                 FrameAnalyzer.Result.Transient
             }
         }
-        if (paused) return
+        if (paused || isAutoStandby) return
         if (result == null) {
             // 아직 첫 화면 프레임이 오지 않았으면 잠시 뒤 재확인 (VirtualDisplay.surface 를 건드리지 않음)
             schedule(500)
@@ -447,6 +496,7 @@ class CaptureService : Service() {
             is FrameAnalyzer.Result.Unchanged -> { lastBoardMs = System.currentTimeMillis() }
             is FrameAnalyzer.Result.Stable -> {
                 lastBoardMs = System.currentTimeMillis()
+                GameWatchService.onBoardConfirmedInCapture()
                 val board = result.board
                 val mine = result.bottom
                 // 양쪽 수를 모두 반복 금지 히스토리에 반영
@@ -483,7 +533,7 @@ class CaptureService : Service() {
         main.postDelayed(watchdog, 8000L)
         EngineRuntime.run {
             try {
-                if (gen != searchGen || paused) return@run
+                if (gen != searchGen || paused || isAutoStandby) return@run
                 val topMoves = EngineRuntime.engine.searchTopMoves(
                     position = Position(board.copyOf(), side),
                     side = side,
@@ -493,7 +543,7 @@ class CaptureService : Service() {
                     uciHistory = snap.uciHistory,
                     bannedUciMoves = snap.bannedUciMoves
                 )
-                if (gen != searchGen || paused) return@run
+                if (gen != searchGen || paused || isAutoStandby) return@run
                 if (topMoves.isEmpty()) {
                     val inCheck = MoveGen.isInCheck(Position(board, side), side)
                     setStatus(if (inCheck) "외통 (장군을 피할 수 없습니다)" else "둘 수 있는 합법수가 없습니다")
@@ -502,7 +552,7 @@ class CaptureService : Service() {
 
                 val visuals = EngineRuntime.buildVisuals(board, topMoves)
                 main.post {
-                    if (paused || gen != searchGen) return@post
+                    if (paused || isAutoStandby || gen != searchGen) return@post
                     overlay?.apply {
                         state = OverlayState(visuals, note)
                         visibility = View.VISIBLE
@@ -510,7 +560,7 @@ class CaptureService : Service() {
                     }
                 }
             } catch (_: Throwable) {
-                if (gen == searchGen && !paused) {
+                if (gen == searchGen && !paused && !isAutoStandby) {
                     work?.post { analyzer.resetState(); schedule(500) }
                 }
             } finally {
@@ -521,7 +571,7 @@ class CaptureService : Service() {
 
     override fun onDestroy() {
         cleanupCapture()
-        if (restartable) postIdleNotification()
+        if (restartable && !GameWatchService.isRunning) postIdleNotification()
         super.onDestroy()
     }
 }

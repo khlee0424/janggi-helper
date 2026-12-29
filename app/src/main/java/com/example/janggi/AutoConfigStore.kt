@@ -1,10 +1,11 @@
 package com.example.janggi
 
+import android.app.AppOpsManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
-import android.provider.Settings
+import android.os.Process
 import android.view.inputmethod.InputMethodManager
 import com.example.janggi.core.GamePackageDetector
 
@@ -14,7 +15,7 @@ internal data class InstalledAppInfo(
     val isLikelyJanggi: Boolean
 )
 
-/** 자동 인식 설정 저장소 및 설치 앱/런처/키보드 패키지 조회 헬퍼 */
+/** 자동 감지 설정 저장소 및 UsageStats 권한/설치 앱/런처/키보드 패키지 조회 헬퍼 */
 internal object AutoConfigStore {
     private const val PREFS = "auto_cfg"
     private const val KEY_SELECTED = "selected_pkgs"
@@ -22,6 +23,7 @@ internal object AutoConfigStore {
     private const val KEY_LEARNED = "learned_pkgs"
     private const val KEY_AUTO_LEARN = "auto_learn"
     private const val KEY_ALWAYS_ALL = "always_all"
+    private const val KEY_WATCH_ENABLED = "watch_enabled"
 
     private fun prefs(ctx: Context) = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
@@ -39,6 +41,13 @@ internal object AutoConfigStore {
 
     fun isAlwaysAllEnabled(ctx: Context): Boolean =
         prefs(ctx).getBoolean(KEY_ALWAYS_ALL, false)
+
+    fun isWatchEnabledPref(ctx: Context): Boolean =
+        prefs(ctx).getBoolean(KEY_WATCH_ENABLED, true)
+
+    fun setWatchEnabledPref(ctx: Context, enabled: Boolean) {
+        prefs(ctx).edit().putBoolean(KEY_WATCH_ENABLED, enabled).apply()
+    }
 
     fun saveSelection(
         ctx: Context,
@@ -108,16 +117,18 @@ internal object AutoConfigStore {
         }.getOrDefault(emptySet())
     }
 
-    fun isAccessibilityEnabled(ctx: Context): Boolean {
-        if (AutoCaptureAccessibilityService.isConnected) return true
-        val enabled = Settings.Secure.getString(
-            ctx.contentResolver,
-            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
-        ) ?: return false
-        val target = "${ctx.packageName}/${AutoCaptureAccessibilityService::class.java.name}"
-        val shortTarget = "${ctx.packageName}/.${AutoCaptureAccessibilityService::class.java.simpleName}"
-        return enabled.split(':').any {
-            it.equals(target, ignoreCase = true) || it.equals(shortTarget, ignoreCase = true)
+    fun hasUsageStatsPermission(ctx: Context): Boolean {
+        val appOps = ctx.getSystemService(AppOpsManager::class.java) ?: return false
+        val mode = appOps.unsafeCheckOpNoThrow(
+            AppOpsManager.OPSTR_GET_USAGE_STATS,
+            Process.myUid(),
+            ctx.packageName
+        )
+        return if (mode == AppOpsManager.MODE_DEFAULT) {
+            ctx.checkCallingOrSelfPermission(android.Manifest.permission.PACKAGE_USAGE_STATS) ==
+                PackageManager.PERMISSION_GRANTED
+        } else {
+            mode == AppOpsManager.MODE_ALLOWED
         }
     }
 }

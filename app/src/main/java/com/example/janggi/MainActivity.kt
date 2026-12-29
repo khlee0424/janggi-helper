@@ -24,14 +24,17 @@ class MainActivity : ComponentActivity() {
     private lateinit var statusView: TextView
     private lateinit var targetsView: TextView
     private lateinit var autoLearnCheck: CheckBox
-    private lateinit var autoPauseBtn: Button
 
     private val projection = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
         if (r.resultCode == Activity.RESULT_OK && r.data != null) {
             val i = Intent(this, CaptureService::class.java).setAction(CaptureService.ACTION_START)
                 .putExtra("code", r.resultCode).putExtra("data", r.data)
             startForegroundService(i)
+            GameWatchService.onCaptureStarted()
+        } else {
+            GameWatchService.onPromptCanceled()
         }
+        statusView.postDelayed({ refreshStatus() }, 200L)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -62,12 +65,11 @@ class MainActivity : ComponentActivity() {
         root.addView(TextView(this).apply {
             textSize = 18f
             setTypeface(typeface, Typeface.BOLD)
-            text = "장기 추천 v3.6"
+            text = "장기 추천 v3.7"
         })
 
-        // 실시간 자동 인식 상태 배너
         statusView = TextView(this).apply {
-            textSize = 14.5f
+            textSize = 14f
             setTypeface(typeface, Typeface.BOLD)
             setPadding((12 * d).toInt(), (10 * d).toInt(), (12 * d).toInt(), (10 * d).toInt())
             setBackgroundColor(Color.rgb(236, 241, 248))
@@ -83,21 +85,26 @@ class MainActivity : ComponentActivity() {
         }
         root.addView(targetsView)
 
-        root.addView(sectionHeader("자동 인식 모드 (권장 — 매번 시작/공유앱 선택 불필요)"))
+        root.addView(sectionHeader("게임 실행 자동 감지 (Play 프로텍트 호환)"))
         root.addView(TextView(this).apply {
             textSize = 13f
-            text = "접근성 서비스를 한 번만 켜 두면, 앱을 열거나 '공유할 앱'을 고르지 않아도 장기 게임 실행 시 자동으로 인식·추천하고 게임을 나가면 즉시 중지합니다.\n" +
-                "※ Android 13 이상(One UI 등)에서 직접 설치한 APK는 접근성 스위치가 회색으로 잠겨 있을 수 있습니다. 그때는 아래 [앱 정보 열기] → 오른쪽 위 ⋮ → '제한된 설정 허용'을 한 번 눌러 주세요."
+            text = "접근성 권한을 완전히 제거하고 표준 '사용정보 접근 허용(UsageStatsManager)'으로 전환했습니다.\n" +
+                "• 장기 게임을 열면 '공유할 앱 선택' 없이 전체 화면 캡처([지금 시작])만 1회 띄웁니다.\n" +
+                "• 다른 앱으로 이동하면 화면 캡처를 유지한 채 0% 자동 대기(오버레이 숨김)로 들어가므로, 다시 게임으로 돌아오거나 다음 판을 시작할 때는 아무 버튼도 누를 필요 없이 즉시 재개됩니다."
         })
 
-        root.addView(button("1. 자동 인식 켜기 / 설정 (접근성)") {
-            runCatching { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
-                .onFailure { Toast.makeText(this, "접근성 설정 화면을 열 수 없습니다", Toast.LENGTH_SHORT).show() }
+        root.addView(button("1. 오버레이 권한 허용") {
+            startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
         })
-        root.addView(button("앱 정보 열기 ('제한된 설정 허용' 해제용)") {
-            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+        root.addView(button("2. 사용정보 접근 허용 (게임 실행 자동 감지)") {
+            val perPkg = Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS, Uri.parse("package:$packageName"))
+            runCatching { startActivity(perPkg) }
+                .onFailure {
+                    runCatching { startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)) }
+                        .onFailure { Toast.makeText(this, "사용정보 접근 설정 화면을 열 수 없습니다", Toast.LENGTH_SHORT).show() }
+                }
         })
-        root.addView(button("2. 자동 인식할 게임 앱 선택") {
+        root.addView(button("감지할 게임 앱 선택") {
             showAppPickerDialog()
         })
 
@@ -113,36 +120,33 @@ class MainActivity : ComponentActivity() {
                     autoLearn = checked,
                     alwaysAll = AutoConfigStore.isAlwaysAllEnabled(this@MainActivity)
                 )
-                broadcastAutoAction(AutoCaptureAccessibilityService.ACTION_AUTO_RELOAD_CONFIG)
+                reloadWatchIfRunning()
                 refreshStatus()
             }
         }
         root.addView(autoLearnCheck)
 
-        autoPauseBtn = button("자동 인식 일시정지 / 재개") {
-            if (!AutoCaptureAccessibilityService.isConnected) {
-                Toast.makeText(this, "먼저 [1. 자동 인식 켜기]에서 접근성을 켜 주세요", Toast.LENGTH_SHORT).show()
+        root.addView(button("자동 게임 감지 켜기 / 다시 시작") {
+            if (!Settings.canDrawOverlays(this)) {
+                Toast.makeText(this, "먼저 [1. 오버레이 권한 허용]을 켜 주세요", Toast.LENGTH_SHORT).show()
+                startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
                 return@button
             }
-            val act = if (AutoCaptureAccessibilityService.isAutoPaused) {
-                AutoCaptureAccessibilityService.ACTION_AUTO_RESUME
-            } else {
-                AutoCaptureAccessibilityService.ACTION_AUTO_PAUSE
+            if (!AutoConfigStore.hasUsageStatsPermission(this)) {
+                Toast.makeText(this, "먼저 [2. 사용정보 접근 허용]을 켜 주세요", Toast.LENGTH_SHORT).show()
+                runCatching { startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS, Uri.parse("package:$packageName"))) }
+                    .onFailure { runCatching { startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)) } }
+                return@button
             }
-            broadcastAutoAction(act)
-            statusView.postDelayed({ refreshStatus() }, 180L)
-        }
-        root.addView(autoPauseBtn)
+            AutoConfigStore.setWatchEnabledPref(this, true)
+            runCatching {
+                startForegroundService(Intent(this, GameWatchService::class.java).setAction(GameWatchService.ACTION_START_WATCH))
+            }
+            statusView.postDelayed({ refreshStatus() }, 200L)
+        })
 
-        root.addView(sectionHeader("수동 화면 캡처 모드 (보조 — 접근성을 쓰지 않을 때만)"))
-        root.addView(TextView(this).apply {
-            textSize = 13f
-            text = "Android 14+에서는 수동 시작 시 '단일 앱 선택' 대신 '전체 화면'을 기본으로 요청합니다."
-        })
-        root.addView(button("오버레이 권한 설정") {
-            startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
-        })
-        root.addView(button("수동 시작 (전체 화면 캡처)") {
+        root.addView(sectionHeader("캡처 세션 직접 제어"))
+        root.addView(button("지금 바로 전체화면 공유 연결 (수동 1회)") {
             if (!Settings.canDrawOverlays(this)) {
                 startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
                 return@button
@@ -155,15 +159,19 @@ class MainActivity : ComponentActivity() {
             }
             projection.launch(intent)
         })
-        root.addView(button("수동 일시정지 / 재개") {
+        root.addView(button("일시정지 / 재개") {
             val a = if (CaptureService.isPaused) CaptureService.ACTION_RESUME else CaptureService.ACTION_PAUSE
             runCatching { startService(Intent(this, CaptureService::class.java).setAction(a)) }
+            statusView.postDelayed({ refreshStatus() }, 180L)
         })
-        root.addView(button("수동 종료") {
-            runCatching { startService(Intent(this, CaptureService::class.java).setAction(CaptureService.ACTION_STOP)) }
+        root.addView(button("완전히 종료") {
+            AutoConfigStore.setWatchEnabledPref(this, false)
+            runCatching { startService(Intent(this, GameWatchService::class.java).setAction(GameWatchService.ACTION_STOP_WATCH)) }
+            runCatching { stopService(Intent(this, CaptureService::class.java)) }
+            statusView.postDelayed({ refreshStatus() }, 220L)
         })
 
-        root.addView(sectionHeader("탑재 엔진 · 기능 (v3.6)"))
+        root.addView(sectionHeader("탑재 엔진 · 기능 (v3.7)"))
         root.addView(TextView(this).apply {
             textSize = 13.5f
             text = "• 대한장기협회 프로 기보 2,430국 기반 29,207국면 확장 DB\n" +
@@ -179,39 +187,64 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        val hasOverlay = Settings.canDrawOverlays(this)
+        val hasUsage = AutoConfigStore.hasUsageStatsPermission(this)
+        if (hasOverlay && hasUsage && AutoConfigStore.isWatchEnabledPref(this) && !GameWatchService.isRunning) {
+            runCatching {
+                startForegroundService(Intent(this, GameWatchService::class.java).setAction(GameWatchService.ACTION_START_WATCH))
+            }
+            statusView.postDelayed({ refreshStatus() }, 250L)
+        }
         refreshStatus()
     }
 
-    private fun broadcastAutoAction(action: String) {
-        sendBroadcast(Intent(action).setPackage(packageName))
+    private fun reloadWatchIfRunning() {
+        if (GameWatchService.isRunning) {
+            runCatching {
+                startService(Intent(this, GameWatchService::class.java).setAction(GameWatchService.ACTION_RELOAD_CONFIG))
+            }
+        }
     }
 
     private fun refreshStatus() {
-        val enabled = AutoConfigStore.isAccessibilityEnabled(this)
-        val connected = AutoCaptureAccessibilityService.isConnected
-        val paused = AutoCaptureAccessibilityService.isAutoPaused
+        val hasOverlay = Settings.canDrawOverlays(this)
+        val hasUsage = AutoConfigStore.hasUsageStatsPermission(this)
+        val watchOn = GameWatchService.isRunning
+        val capOn = CaptureService.isRunning
+        val paused = CaptureService.isPaused
+        val standby = CaptureService.isAutoStandby
+
+        val lines = ArrayList<String>(2)
         when {
-            connected && paused -> {
-                statusView.text = "⏸ 자동 인식 일시정지됨 (접근성 연결됨)"
+            capOn && paused -> {
+                lines.add("⏸ 추천 일시정지됨 (알림/버튼에서 재개)")
                 statusView.setBackgroundColor(Color.rgb(255, 244, 224))
-                autoPauseBtn.text = "자동 인식 재개"
             }
-            connected -> {
-                statusView.text = "✅ 자동 인식 켜짐 — 게임을 실행하면 공유앱 선택 없이 자동 인식합니다"
+            capOn && standby -> {
+                lines.add("✅ 자동 대기 중 — 장기 게임으로 가면 허용창 없이 즉시 재개")
                 statusView.setBackgroundColor(Color.rgb(228, 246, 232))
-                autoPauseBtn.text = "자동 인식 일시정지"
             }
-            enabled -> {
-                statusView.text = "⏳ 접근성 설정 켜짐 — 서비스 연결 대기 중 (잠시 후 다시 확인)"
-                statusView.setBackgroundColor(Color.rgb(255, 249, 222))
-                autoPauseBtn.text = "자동 인식 일시정지 / 재개"
+            capOn -> {
+                lines.add("✅ 화면 인식 실행 중 (자동 감지: ${if (watchOn) "켜짐" else "꺼짐"})")
+                statusView.setBackgroundColor(Color.rgb(228, 246, 232))
+            }
+            watchOn && hasUsage -> {
+                lines.add("✅ 자동 게임 감지 켜짐 — 장기 게임을 열면 자동 실행됩니다")
+                statusView.setBackgroundColor(Color.rgb(228, 246, 232))
             }
             else -> {
-                statusView.text = "⚪ 자동 인식 꺼짐 — 아래 [1. 자동 인식 켜기]에서 한 번만 켜 두세요"
+                val missing = ArrayList<String>(2)
+                if (!hasOverlay) missing.add("오버레이")
+                if (!hasUsage) missing.add("사용정보 접근")
+                if (missing.isNotEmpty()) {
+                    lines.add("⚪ 권한 필요: ${missing.joinToString(", ")}")
+                } else {
+                    lines.add("⚪ 자동 감지 꺼짐 — [자동 게임 감지 켜기]를 눌러 주세요")
+                }
                 statusView.setBackgroundColor(Color.rgb(236, 241, 248))
-                autoPauseBtn.text = "자동 인식 일시정지 / 재개"
             }
         }
+        statusView.text = lines.joinToString("\n")
 
         val apps = runCatching { AutoConfigStore.queryLaunchableApps(this) }.getOrDefault(emptyList())
         val selected = AutoConfigStore.getSelected(this)
@@ -231,7 +264,7 @@ class MainActivity : ComponentActivity() {
         targetsView.text = buildString {
             append("감지 대상 게임: ")
             if (activeLabels.isEmpty()) {
-                append(if (autoLearn) "아직 없음 (장기판이 있는 앱을 열면 자동 등록)" else "없음 ([2. 자동 인식할 게임 앱 선택]에서 지정)")
+                append(if (autoLearn) "아직 없음 (장기판이 있는 앱을 열면 자동 등록)" else "없음 ([감지할 게임 앱 선택]에서 지정)")
             } else {
                 append(activeLabels.joinToString(", "))
             }
@@ -265,7 +298,7 @@ class MainActivity : ComponentActivity() {
         }
 
         AlertDialog.Builder(this)
-            .setTitle("자동 인식할 게임 앱 선택")
+            .setTitle("감지할 게임 앱 선택")
             .setMultiChoiceItems(names, checked) { _, which, isChecked ->
                 checked[which] = isChecked
             }
@@ -288,7 +321,7 @@ class MainActivity : ComponentActivity() {
                     autoLearn = AutoConfigStore.isAutoLearnEnabled(this),
                     alwaysAll = AutoConfigStore.isAlwaysAllEnabled(this)
                 )
-                broadcastAutoAction(AutoCaptureAccessibilityService.ACTION_AUTO_RELOAD_CONFIG)
+                reloadWatchIfRunning()
                 refreshStatus()
             }
             .setNegativeButton("취소", null)

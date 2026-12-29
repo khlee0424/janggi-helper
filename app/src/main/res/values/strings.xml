@@ -1,6 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<resources>
-    <string name="auto_detect_service_label">장기 추천 자동 인식</string>
-    <string name="auto_detect_service_summary">장기 게임 실행 시 공유앱 선택 없이 자동으로 화면을 인식해 추천수를 표시합니다 (연습·복기용)</string>
-    <string name="auto_detect_service_desc">지정한 장기 게임 앱이 실행될 때만 자동으로 장기판과 차례(광원)를 인식하여 1순위(빨강)·2순위(주황) 추천수를 표시합니다. 다른 앱으로 이동하면 즉시 캡처를 중지하며, 자동 터치(대리 착수) 기능은 포함하지 않습니다.</string>
-</resources>

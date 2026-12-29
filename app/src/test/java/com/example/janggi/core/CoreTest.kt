@@ -511,7 +511,7 @@ class CoreTest {
             if (cand.from == 7 * 9 + 4) {
                 assertEquals("Pinned rook on (7,4) must stay on file 4", 4, cand.to % 9)
             }
-            val after = rookPin.copy().apply { sq[cand.to] = sq[cand.from]; sq[cand.from] = 0 }
+            val after = rookPin.copy().apply { if (!cand.isPass) { sq[cand.to] = sq[cand.from]; sq[cand.from] = 0 } }
             assertFalse("Candidate $cand must not expose king to cannon check", MoveGen.isInCheck(after, HAN))
         }
 
@@ -529,7 +529,7 @@ class CoreTest {
             if (cand.from == 7 * 9 + 4) {
                 assertEquals("Pinned cannon on (7,4) must stay on file 4", 4, cand.to % 9)
             }
-            val after = cannonPin.copy().apply { sq[cand.to] = sq[cand.from]; sq[cand.from] = 0 }
+            val after = cannonPin.copy().apply { if (!cand.isPass) { sq[cand.to] = sq[cand.from]; sq[cand.from] = 0 } }
             assertFalse("Candidate $cand must not leave king in check", MoveGen.isInCheck(after, HAN))
         }
 

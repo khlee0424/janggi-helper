@@ -96,9 +96,9 @@ internal object EngineRuntime {
                         nnueFile.outputStream().use { out -> inp.copyTo(out) }
                     }
                 }
-                // Android 시스템/SurfaceFlinger/게임 UI용 코어를 남기기 위해 최대 4코어 · 128MB 해시 사용
+                // Android 시스템/SurfaceFlinger/게임 UI용 코어를 남기기 위해 최대 4코어 · 256MB 해시(약 2,500만 엔트리) 사용
                 val cores = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
-                FairyStockfish.init(nnueFile.absolutePath, threads = cores, hashMb = 128)
+                FairyStockfish.init(nnueFile.absolutePath, threads = cores, hashMb = 256)
             } catch (_: Throwable) {
                 // 실패 시 내장 합법수 Multi-PV 엔진 + 프로 포진 북으로 자동 폴백
             } finally {

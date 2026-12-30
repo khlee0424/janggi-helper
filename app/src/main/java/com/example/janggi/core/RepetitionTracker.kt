@@ -1,15 +1,11 @@
 package com.example.janggi.core
 
-import kotlin.math.abs
-
 /**
- * 실시간 캡처 국면 변화 추적 및 동일수/동일국면 3회 반복 금지(모노몹 장기 규칙) 판정기.
+ * 실시간 캡처 국면 변화 추적 및 동일수/동일국면 3회 반복 금지 판정기.
  *
- * - 대국 중간부터 캡처가 시작되어도 그 시점을 기준점(anchorFen)으로 삼아 이후 기물 이동을 역추적한다.
- * - 포획(잡기)이 발생하면 불가역 변화이므로 반복 기록을 리셋한다.
- * - 모노몹 장기 규칙("동일한 수를 2회 반복하였습니다. 동일한 수를 3회 이상 반복할 수 없습니다"):
- *   1) 가역(비포획) 구간에서 동일한 기물 이동(piece, from -> to)을 이미 2회 둔 경우 3회째 금지
- *   2) 해당 수를 두었을 때 도달하는 보드 상태가 가역 구간에서 이미 2회 이상 등장한 경우(3회 동형 반복) 금지
+ * - @Synchronized 로 janggi-work 스레드와 janggi-engine 스레드(Pondering) 간 동시 접근을 안전하게 보호한다.
+ * - 상대방 '한수쉼'으로 보드는 같고 차례만 바뀐 경우에도 UCI 패스 수(<king><king>)를 기록해 반복수 체인을 유지한다.
+ * - previewAfterOpponentMove() 로 실제 상태를 변경하지 않고 예상 응수 이후의 반복 금지수를 사전 계산한다.
  */
 class RepetitionTracker {
     data class StateSnapshot(
@@ -23,14 +19,17 @@ class RepetitionTracker {
     private var lastBoard: IntArray? = null
     private var anchorBoard: IntArray? = null
     private var anchorTurn: Int = CHO
+    private var lastObservedTurn: Int = 0
     private val uciMoves = ArrayList<String>()
     private val boardSnapshots = ArrayList<IntArray>()
     private val moveCounts = HashMap<String, Int>()
 
+    @Synchronized
     fun reset() {
         bottomSide = 0
         lastBoard = null
         anchorBoard = null
+        lastObservedTurn = 0
         uciMoves.clear()
         boardSnapshots.clear()
         moveCounts.clear()
@@ -38,18 +37,42 @@ class RepetitionTracker {
 
     /**
      * 새 확정 보드(now)를 반영하고 현재 차례 추정값·히스토리·반복 금지수 목록을 반환한다.
-     * targetSide: 추천수를 계산할 진영(일반적으로 내 진영 bottom)
-     * currentTurn: 광원/장군 등으로 판별한 실제 현재 차례(0이면 자동 추정)
      */
+    @Synchronized
     fun observe(now: IntArray, bottom: Int, targetSide: Int = bottom, currentTurn: Int = 0): StateSnapshot {
         val prev = lastBoard
         if (prev == null || bottom != bottomSide || totalPieces(now) > totalPieces(prev)) {
-            // 첫 캡처이거나 진영 변경 또는 새 대국 시작(기물 수 증가)
             val initTurn = if (currentTurn != 0) currentTurn else if (Vision.isInitial32(now)) CHO else 0
             startAnchor(now, bottom, if (initTurn != 0) initTurn else targetSide)
+            lastObservedTurn = if (initTurn != 0) initTurn else targetSide
             return buildSnapshot(now, bottom, targetSide, initTurn)
         }
         if (now.contentEquals(prev)) {
+            if (currentTurn != 0 && lastObservedTurn != 0 && currentTurn != lastObservedTurn) {
+                // 동일 보드에서 차례만 전환됨 => 상대(또는 직전 차례)의 '한수쉼' 반영
+                val passerSide = -currentTurn
+                val expectedMover = if (uciMoves.size % 2 == 0) anchorTurn else -anchorTurn
+                val kingIdx = now.indexOfFirst { it == PK * passerSide }
+                if (anchorBoard != null && expectedMover == passerSide && kingIdx >= 0 &&
+                    !MoveGen.isInCheck(Position(now, bottom), passerSide)
+                ) {
+                    uciMoves.add(JanggiFen.screenMoveToUci(kingIdx, kingIdx, bottom))
+                    boardSnapshots.add(now.copyOf())
+                    if (uciMoves.size > 240) {
+                        anchorBoard = now.copyOf()
+                        anchorTurn = currentTurn
+                        uciMoves.clear()
+                    }
+                    trimHistory()
+                } else {
+                    anchorBoard = now.copyOf()
+                    anchorTurn = currentTurn
+                    uciMoves.clear()
+                }
+                lastObservedTurn = currentTurn
+            } else if (currentTurn != 0 && lastObservedTurn == 0) {
+                lastObservedTurn = currentTurn
+            }
             return buildSnapshot(now, bottom, targetSide, currentTurn)
         }
 
@@ -58,19 +81,18 @@ class RepetitionTracker {
         val diff = deduceTransition(prev, now)
         when {
             diff == null -> {
-                // 3수 이상 건너뛰었거나 무르기 등: 현재 시점을 새 기준점으로 재설정
-                startAnchor(now, bottom, if (currentTurn != 0) currentTurn else targetSide)
+                val t = if (currentTurn != 0) currentTurn else targetSide
+                startAnchor(now, bottom, t)
+                lastObservedTurn = t
                 return buildSnapshot(now, bottom, targetSide, currentTurn)
             }
             diff.captureOccurred || nowCount < prevCount -> {
-                // 기물 포획 발생 -> 불가역 변화이므로 반복 카운트 초기화
                 val nextTurn = if (currentTurn != 0) currentTurn else -diff.lastMover
                 startAnchor(now, bottom, nextTurn)
+                lastObservedTurn = nextTurn
                 return buildSnapshot(now, bottom, targetSide, nextTurn)
             }
             else -> {
-                // 비포획 가역 이동(1수 또는 빠른 응수 포함 2수) 기록 누적
-                // 단, 한수 쉼·프레임 누락 등으로 차례/합법성 사슬이 끊어지면 새 기준점으로 안전하게 재설정한다.
                 var cur = prev.copyOf()
                 var chainValid = anchorBoard != null
                 if (chainValid) {
@@ -94,7 +116,6 @@ class RepetitionTracker {
                 }
                 val nextTurn = -diff.lastMover
                 if (!chainValid) {
-                    // 이동 횟수/국면 히스토리는 유지하되 엔진에 넘길 anchorFen 만 현재 시점으로 재설정
                     cur = prev.copyOf()
                     for (step in diff.steps) {
                         val piece = cur[step.first]
@@ -108,6 +129,7 @@ class RepetitionTracker {
                     anchorTurn = nextTurn
                     uciMoves.clear()
                     lastBoard = now.copyOf()
+                    lastObservedTurn = if (currentTurn != 0) currentTurn else nextTurn
                     trimHistory()
                     return buildSnapshot(now, bottom, targetSide, nextTurn)
                 }
@@ -124,7 +146,7 @@ class RepetitionTracker {
                     boardSnapshots.add(cur.copyOf())
                 }
                 lastBoard = now.copyOf()
-                // 초장기전 메모리/히스토리 재실행 상한 보호
+                lastObservedTurn = if (currentTurn != 0) currentTurn else nextTurn
                 if (uciMoves.size > 240) {
                     anchorBoard = now.copyOf()
                     anchorTurn = nextTurn
@@ -133,6 +155,62 @@ class RepetitionTracker {
                 trimHistory()
                 return buildSnapshot(now, bottom, targetSide, nextTurn)
             }
+        }
+    }
+
+    /**
+     * Pondering 전용 읽기 전용 미리보기: 실제 내부 상태를 변경하지 않고,
+     * 상대가 oppFrom -> oppTo 를 두었다고 가정했을 때 내 차례의 StateSnapshot 을 반환한다.
+     */
+    @Synchronized
+    fun previewAfterOpponentMove(
+        oppBoard: IntArray,
+        predBoard: IntArray,
+        oppFrom: Int,
+        oppTo: Int,
+        bottom: Int,
+        mySide: Int
+    ): StateSnapshot {
+        val isCapture = oppBoard[oppTo] != 0
+        if (isCapture) {
+            return StateSnapshot(
+                anchorFen = JanggiFen.toFen(predBoard, bottom, mySide),
+                uciHistory = emptyList(),
+                bannedUciMoves = emptySet(),
+                inferredTurn = mySide
+            )
+        }
+        val oppPiece = oppBoard[oppFrom]
+        val oppMoveKey = "${oppPiece}:${oppFrom}->${oppTo}"
+        val banned = computeBannedMovesInternal(
+            board = predBoard,
+            bottom = bottom,
+            targetSide = mySide,
+            extraMoveKey = oppMoveKey,
+            extraBoard = predBoard
+        )
+        val expectedTurnBefore = if (uciMoves.size % 2 == 0) anchorTurn else -anchorTurn
+        val canExtendHistory = anchorBoard != null &&
+            lastBoard != null &&
+            lastBoard!!.contentEquals(oppBoard) &&
+            expectedTurnBefore == -mySide &&
+            uciMoves.size < 240
+
+        return if (canExtendHistory) {
+            val oppUci = JanggiFen.screenMoveToUci(oppFrom, oppTo, bottom)
+            StateSnapshot(
+                anchorFen = JanggiFen.toFen(anchorBoard!!, bottom, anchorTurn),
+                uciHistory = uciMoves.toList() + oppUci,
+                bannedUciMoves = banned,
+                inferredTurn = mySide
+            )
+        } else {
+            StateSnapshot(
+                anchorFen = JanggiFen.toFen(predBoard, bottom, mySide),
+                uciHistory = emptyList(),
+                bannedUciMoves = banned,
+                inferredTurn = mySide
+            )
         }
     }
 
@@ -146,24 +224,34 @@ class RepetitionTracker {
     }
 
     /** 특정 국면에서 targetSide가 두면 3회 반복 금지에 걸리는 UCI 수 집합을 계산 */
-    fun computeBannedMoves(board: IntArray, bottom: Int, targetSide: Int): Set<String> {
+    @Synchronized
+    fun computeBannedMoves(board: IntArray, bottom: Int, targetSide: Int): Set<String> =
+        computeBannedMovesInternal(board, bottom, targetSide, extraMoveKey = null, extraBoard = null)
+
+    private fun computeBannedMovesInternal(
+        board: IntArray,
+        bottom: Int,
+        targetSide: Int,
+        extraMoveKey: String?,
+        extraBoard: IntArray?
+    ): Set<String> {
         val banned = HashSet<String>()
         val pos = Position(board.copyOf(), bottom)
         val legal = MoveGen.legalMoves(pos, targetSide)
         for (m in legal) {
             val from = moveFrom(m)
             val to = moveTo(m)
-            if (board[to] != 0) continue // 포획수는 반복수 금지에 해당하지 않음
+            if (board[to] != 0) continue
             val piece = board[from]
             val moveKey = "${piece}:${from}->${to}"
-            val playedTimes = moveCounts[moveKey] ?: 0
+            val playedTimes = (moveCounts[moveKey] ?: 0) + (if (moveKey == extraMoveKey) 1 else 0)
 
             val next = board.copyOf()
             next[to] = piece
             next[from] = 0
-            val sameBoardCount = boardSnapshots.count { it.contentEquals(next) }
+            var sameBoardCount = boardSnapshots.count { it.contentEquals(next) }
+            if (extraBoard != null && extraBoard.contentEquals(next)) sameBoardCount++
 
-            // 이미 2회 같은 수를 반복했거나(3회째 금지), 동일 보드 국면이 이미 2회 등장한 경우(3회째 동형) 금지
             if (playedTimes >= 2 || sameBoardCount >= 2) {
                 banned.add(JanggiFen.screenMoveToUci(from, to, bottom))
             }
@@ -176,6 +264,7 @@ class RepetitionTracker {
         lastBoard = board.copyOf()
         anchorBoard = board.copyOf()
         anchorTurn = turn
+        lastObservedTurn = turn
         uciMoves.clear()
         boardSnapshots.clear()
         boardSnapshots.add(board.copyOf())
@@ -191,8 +280,7 @@ class RepetitionTracker {
             myInCheck -> targetSide
             else -> inferredTurn
         }
-        val banned = computeBannedMoves(now, bottom, targetSide)
-        // anchorTurn에서 시작해 uciMoves 수만큼 진행했을 때 현재 차례가 targetSide와 맞는지 확인
+        val banned = computeBannedMovesInternal(now, bottom, targetSide, null, null)
         val expectedTurnAfterHistory = if (uciMoves.size % 2 == 0) anchorTurn else -anchorTurn
         val anchorFen: String
         val hist: List<String>
@@ -200,7 +288,6 @@ class RepetitionTracker {
             anchorFen = JanggiFen.toFen(anchorBoard!!, bottom, anchorTurn)
             hist = uciMoves.toList()
         } else {
-            // 중간에 상대 차례 상태에서 참고용 탐색을 돌리는 경우 현재 보드 FEN 직접 사용 (banMoves는 그대로 유지!)
             anchorFen = JanggiFen.toFen(now, bottom, targetSide)
             hist = emptyList()
         }
@@ -221,7 +308,6 @@ class RepetitionTracker {
             if (now[i] == 0 && prev[i] != 0) vacated.add(i)
             else if (now[i] != 0) changedDest.add(i)
         }
-        // 1) 일반적인 1수 이동 (비포획 또는 포획)
         if (vacated.size == 1 && changedDest.size == 1) {
             val from = vacated[0]
             val to = changedDest[0]
@@ -230,7 +316,6 @@ class RepetitionTracker {
                 return Transition(listOf(from to to), sideOf(now[to]), cap)
             }
         }
-        // 2) 내가 둔 직후 AI가 빠르게 응수해 2수가 한 번에 바뀐 경우 (각 진영 1수씩 비포획 이동)
         if (vacated.size == 2 && changedDest.size == 2) {
             val f0 = vacated[0]; val f1 = vacated[1]
             val t0 = changedDest[0]; val t1 = changedDest[1]
@@ -240,7 +325,6 @@ class RepetitionTracker {
                 if (pairA || pairB) {
                     val m0 = if (pairA) f0 to t0 else f0 to t1
                     val m1 = if (pairA) f1 to t1 else f1 to t0
-                    // 직전 차례(expectedTurn)가 먼저 둔 것으로 정렬
                     val curExpected = if (uciMoves.size % 2 == 0) anchorTurn else -anchorTurn
                     return if (sideOf(prev[m0.first]) == curExpected) {
                         Transition(listOf(m0, m1), sideOf(prev[m1.first]), false)

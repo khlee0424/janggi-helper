@@ -241,7 +241,8 @@ data class CandidateMove(
     val depth: Int,
     val uci: String,
     val proGames: Int = 0,  // 한국 프로 9단 기보 등장 횟수
-    val proWinRate: Int = 0 // 프로 기보 승률(%)
+    val proWinRate: Int = 0, // 프로 기보 승률(%)
+    val pvUci: String = ""  // PV 전체 라인 (상대 응수 선행 탐색용)
 ) {
     fun formattedScore(): String {
         if (mateIn != null) {
@@ -336,13 +337,18 @@ class Engine {
                 return emptyList()
             }
 
-            // Split-Beam MultiPV=1: 1순위에 72% 집중 탐색 후 핫 TT를 유지한 채 1순위를 제외하고 2순위를 28% 단일빔 탐색
+            // Split-Beam MultiPV=1: 1순위에 75% 집중 탐색 후 핫 TT를 유지한 채 1순위를 제외하고 2순위를 25% 단일빔 탐색
             if (!fastSeedOnly && topK >= 2 && timeMs >= 1100L && legalMoves.size >= 2) {
-                val t1 = (timeMs * 72L / 100L).toInt().coerceAtLeast(600)
+                val t1 = (timeMs * 75L / 100L).toInt().coerceAtLeast(650)
                 val lines1 = runNativeQuery(nativeBanMoves, mpv = 1, budgetMs = t1)
                 val best1 = lines1.firstOrNull()
                 if (best1 != null) {
-                    val t2 = (timeMs - t1).toInt().coerceAtLeast(300)
+                    val rem = (timeMs - t1).toInt().coerceAtLeast(300)
+                    val t2 = if (best1.mateIn != null && best1.mateIn in 1..5) {
+                        minOf(550, rem.coerceAtLeast(250))
+                    } else {
+                        rem
+                    }
                     val lines2 = runNativeQuery(nativeBanMoves + best1.firstMoveUci, mpv = 1, budgetMs = t2)
                     val combined = ArrayList<NativePv>(2)
                     combined.add(best1)
@@ -421,6 +427,7 @@ class Engine {
             val mateIn: Int?,
             val depth: Int,
             val uci: String,
+            val pvUci: String,
             val pro: ProBookEntry?,
             val rankScore: Double
         )
@@ -490,6 +497,7 @@ class Engine {
                     mateIn = nl.mateIn,
                     depth = nl.depth,
                     uci = nl.firstMoveUci,
+                    pvUci = nl.pvUci,
                     pro = pro,
                     rankScore = nl.scoreCp + proBonus + passPenalty + bikjangAdj
                 )
@@ -513,6 +521,7 @@ class Engine {
                             mateIn = null,
                             depth = nativeLines.first().depth,
                             uci = uci,
+                            pvUci = uci,
                             pro = pro,
                             rankScore = (bestNnueCp - 15).toDouble()
                         )
@@ -535,7 +544,8 @@ class Engine {
                     depth = rc.depth,
                     uci = rc.uci,
                     proGames = rc.pro?.games ?: 0,
-                    proWinRate = rc.pro?.winRatePct ?: 0
+                    proWinRate = rc.pro?.winRatePct ?: 0,
+                    pvUci = rc.pvUci
                 )
             }
     }

@@ -65,7 +65,7 @@ class MainActivity : ComponentActivity() {
         root.addView(TextView(this).apply {
             textSize = 18f
             setTypeface(typeface, Typeface.BOLD)
-            text = "장기 추천 v3.7"
+            text = "장기 추천 v4.1"
         })
 
         statusView = TextView(this).apply {
@@ -171,15 +171,15 @@ class MainActivity : ComponentActivity() {
             statusView.postDelayed({ refreshStatus() }, 220L)
         })
 
-        root.addView(sectionHeader("탑재 엔진 · 안정성 (v4.0)"))
+        root.addView(sectionHeader("탑재 엔진 · 안정성 (v4.1)"))
         root.addView(TextView(this).apply {
             textSize = 13.5f
-            text = "• Split-Beam MultiPV=1 3단계 점진적 심층 수읽기 (1차 0.7초 → 심층 → 최종 초심층)\n" +
+            text = "• 상대 차례 예상 착수 초심층 선행 수읽기(Pondering) + 256MB 해시 테이블\n" +
+                "• 단일 통합 필승 탐색(Split-Beam MultiPV=1): 예상 적중 시 즉시/단축 확정, 외통수 발견 시 0초 표시\n" +
+                "• 상대 '한수쉼' / '한수 쉼' 중앙 텍스트(다중 폰트·차분) + 하단 HUD 차례 반전 감지 버그 수정\n" +
                 "• Full-LTO + Precomputed Magics ARMv8.2 DotProd 가속 (최대 4코어 · 배경 우선순위)\n" +
-                "• 프로 9단 진영별 가중치 + NNUE 교차검증 포진 북(29,207국면)\n" +
-                "• 중반 한수 쉼 낭비 차단, 빅장 무승부 회피, 비광원 AI 국면변화 차례 추정\n" +
-                "• 720p 저전력 제로-버퍼 캡처(Image 즉시 반환 · 대기/화면꺼짐 Surface 분리)\n" +
-                "• 오버레이 IPC/스텐실 최적화, 반복추적 메모리 상한 및 프리징·재부팅 원천 차단\n\n" +
+                "• 프로 9단 진영별 가중치 + NNUE 교차검증 포진 북(29,207국면), 중반 한수쉼 차단·빅장 회피\n" +
+                "• 720p 저전력 제로-버퍼 캡처(Image 즉시 반환 · Surface 분리) 및 프리징·메모리 누수 차단\n\n" +
                 "※ 연습·AI 대전·복기 연구용으로 사용하세요. (자동 터치/대리 착수 기능 없음)"
         })
 

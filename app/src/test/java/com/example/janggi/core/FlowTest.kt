@@ -464,6 +464,162 @@ class FlowTest {
         assertTrue("boardSnapshots must stay <= 160, got $snapsSize", snapsSize <= 160)
         assertTrue("moveCounts must stay <= 512, got $countsSize", countsSize <= 512)
     }
+
+    private fun withDarkPassPill(src: Frame, g: Grid, text: String): Frame {
+        val w = src.width
+        val h = src.height
+        val biCls = Class.forName("java.awt.image.BufferedImage")
+        val bi = biCls.getConstructor(Int::class.javaPrimitiveType, Int::class.javaPrimitiveType, Int::class.javaPrimitiveType)
+            .newInstance(w, h, 2) // TYPE_INT_ARGB = 2
+        val px = IntArray(w * h) { src.pixel(it % w, it / w) }
+        biCls.getMethod(
+            "setRGB",
+            Int::class.javaPrimitiveType, Int::class.javaPrimitiveType,
+            Int::class.javaPrimitiveType, Int::class.javaPrimitiveType,
+            IntArray::class.java, Int::class.javaPrimitiveType, Int::class.javaPrimitiveType
+        ).invoke(bi, 0, 0, w, h, px, 0, w)
+
+        val g2 = biCls.getMethod("createGraphics").invoke(bi)
+        val g2Cls = Class.forName("java.awt.Graphics2D")
+        val rhCls = Class.forName("java.awt.RenderingHints")
+        g2Cls.getMethod("setRenderingHint", rhCls.getField("KEY_TEXT_ANTIALIASING").type, Any::class.java)
+            .invoke(g2, rhCls.getField("KEY_TEXT_ANTIALIASING").get(null), rhCls.getField("VALUE_TEXT_ANTIALIAS_ON").get(null))
+
+        val cell = minOf(g.dx, g.dy)
+        val fontCls = Class.forName("java.awt.Font")
+        val font = fontCls.getConstructor(String::class.java, Int::class.javaPrimitiveType, Int::class.javaPrimitiveType)
+            .newInstance("Noto Sans CJK KR", 1, (cell * 0.78f).toInt().coerceAtLeast(16))
+        g2Cls.getMethod("setFont", fontCls).invoke(g2, font)
+
+        val fm = g2Cls.getMethod("getFontMetrics").invoke(g2)
+        val fmCls = Class.forName("java.awt.FontMetrics")
+        val tw = fmCls.getMethod("stringWidth", String::class.java).invoke(fm, text) as Int
+        val ascent = fmCls.getMethod("getAscent").invoke(fm) as Int
+        val descent = fmCls.getMethod("getDescent").invoke(fm) as Int
+        val th = ascent + descent
+        val cx = g.cx(4).toInt()
+        val cy = (g.cy(4) + g.dy * 0.5f).toInt()
+        val tx = cx - tw / 2
+        val ty = cy + ascent / 2 - descent / 2
+        val padX = (cell * 0.45f).toInt()
+        val padY = (cell * 0.25f).toInt()
+
+        val colorCls = Class.forName("java.awt.Color")
+        val colorCtor = colorCls.getConstructor(
+            Int::class.javaPrimitiveType, Int::class.javaPrimitiveType,
+            Int::class.javaPrimitiveType, Int::class.javaPrimitiveType
+        )
+        val setColor = g2Cls.getMethod("setColor", colorCls)
+        setColor.invoke(g2, colorCtor.newInstance(24, 24, 28, 228))
+        g2Cls.getMethod(
+            "fillRoundRect",
+            Int::class.javaPrimitiveType, Int::class.javaPrimitiveType,
+            Int::class.javaPrimitiveType, Int::class.javaPrimitiveType,
+            Int::class.javaPrimitiveType, Int::class.javaPrimitiveType
+        ).invoke(g2, tx - padX, cy - th / 2 - padY, tw + padX * 2, th + padY * 2, padY * 2, padY * 2)
+        setColor.invoke(g2, colorCtor.newInstance(255, 255, 255, 255))
+        g2Cls.getMethod("drawString", String::class.java, Int::class.javaPrimitiveType, Int::class.javaPrimitiveType)
+            .invoke(g2, text, tx, ty)
+        g2Cls.getMethod("dispose").invoke(g2)
+
+        val out = IntArray(w * h)
+        biCls.getMethod(
+            "getRGB",
+            Int::class.javaPrimitiveType, Int::class.javaPrimitiveType,
+            Int::class.javaPrimitiveType, Int::class.javaPrimitiveType,
+            IntArray::class.java, Int::class.javaPrimitiveType, Int::class.javaPrimitiveType
+        ).invoke(bi, 0, 0, w, h, out, 0, w)
+        return ArrayFrame(w, h, out)
+    }
+
+    private fun withHudActiveSide(src: Frame, g: Grid, activeSide: Int): Frame {
+        val w = src.width
+        val h = src.height
+        val px = IntArray(w * h) { src.pixel(it % w, it / w) }
+        val y0 = (g.cy(9) + 1.95f * g.dy).toInt().coerceIn(0, h - 1)
+        val y1 = (g.cy(9) + 2.08f * g.dy).toInt().coerceIn(y0, h - 1)
+        val leftColor = if (activeSide == CHO) 0xFFEEEEEE.toInt() else 0xFF222222.toInt()
+        val rightColor = if (activeSide == HAN) 0xFFEEEEEE.toInt() else 0xFF222222.toInt()
+        for (y in y0..y1) {
+            for (x in (w * 0.04f).toInt()..(w * 0.46f).toInt()) px[y * w + x] = leftColor
+            for (x in (w * 0.54f).toInt()..(w * 0.96f).toInt()) px[y * w + x] = rightColor
+        }
+        return ArrayFrame(w, h, px)
+    }
+
+    @Test fun opponentPassBannerWithGlowStillOnMyPieceFlipsToMyTurn() {
+        val a = FrameAnalyzer()
+        val g = Vision.detectGrid(board).first!!
+        // 1) 내가(HAN) (6,4)를 두어 광원이 내 기물에 있음 -> 상대(CHO) 차례
+        val myGlowBoard = withGlowOn(6, 4)
+        val rOpp = settle(a, myGlowBoard) as FrameAnalyzer.Result.Stable
+        assertEquals(HAN, rOpp.bottom)
+        assertEquals(CHO, rOpp.turn)
+
+        // 2) 상대(CHO)가 한수쉼 -> 광원은 여전히 내 기물(6,4)에 있지만 중앙에 '한수쉼' 글씨 노출
+        val passFrame = withDarkPassPill(myGlowBoard, g, "한수쉼")
+        val mid = a.analyze(passFrame)
+        assertTrue("Pass frame should trigger Pending or Transient, got $mid",
+            mid is FrameAnalyzer.Result.Pending || mid is FrameAnalyzer.Result.Transient)
+
+        // 3) '한수쉼' 알림이 사라진 뒤에도 광원은 여전히 내 기물(6,4)이지만 내 차례(HAN)로 확정!
+        val rMyTurn = settle(a, myGlowBoard) as FrameAnalyzer.Result.Stable
+        assertEquals("After opponent 한수쉼, turn MUST flip to HAN even with glow on HAN piece", HAN, rMyTurn.turn)
+    }
+
+    @Test fun hudBarFlipSignalsOpponentPassWhenTextWasMissed() {
+        val a = FrameAnalyzer()
+        val g = Vision.detectGrid(board).first!!
+        val myGlow = withGlowOn(6, 4)
+        // 상대(CHO) 차례 HUD 바
+        val oppHud = withHudActiveSide(myGlow, g, CHO)
+        val rOpp = settle(a, oppHud) as FrameAnalyzer.Result.Stable
+        assertEquals(CHO, rOpp.turn)
+
+        // 한수쉼 텍스트 프레임을 놓쳤더라도 하단 HUD 바가 HAN으로 반전되면 내 차례(HAN)로 전환!
+        val myHud = withHudActiveSide(myGlow, g, HAN)
+        val rMy = settle(a, myHud) as FrameAnalyzer.Result.Stable
+        assertEquals("HUD flip from CHO to HAN must trigger my turn", HAN, rMy.turn)
+    }
+
+    @Test fun repetitionTrackerHandlesPassAndReadOnlyPonderPreview() {
+        val tracker = RepetitionTracker()
+        val init = Layouts.initial("EHEH", "EHEH", HAN)
+        // 초 선공(CHO)으로 시작 -> 초가 중앙 졸(3,4->4,4) 이동 -> 한 차례(HAN)
+        tracker.observe(init, HAN, HAN, CHO)
+        val afterCho1 = init.copyOf().apply {
+            this[4 * 9 + 4] = this[3 * 9 + 4]
+            this[3 * 9 + 4] = 0
+        }
+        val s1 = tracker.observe(afterCho1, HAN, HAN, HAN)
+        assertEquals(HAN, s1.inferredTurn)
+
+        // 한이 (6,4->5,4) 이동 -> 초 차례(CHO)
+        val afterHan1 = afterCho1.copyOf().apply {
+            this[5 * 9 + 4] = this[6 * 9 + 4]
+            this[6 * 9 + 4] = 0
+        }
+        val sOpp = tracker.observe(afterHan1, HAN, HAN, CHO)
+        assertEquals(CHO, sOpp.inferredTurn)
+
+        // Pondering preview: 초가 (4,4->4,5) 둔다고 가정해도 live tracker 상태는 변경되지 않아야 함
+        val predFrom = 4 * 9 + 4
+        val predTo = 4 * 9 + 5
+        val predBoard = afterHan1.copyOf().apply {
+            this[predTo] = this[predFrom]
+            this[predFrom] = 0
+        }
+        val preview = tracker.previewAfterOpponentMove(afterHan1, predBoard, predFrom, predTo, HAN, HAN)
+        assertEquals(HAN, preview.inferredTurn)
+        assertEquals("Preview history must extend live history by 1 move", 3, preview.uciHistory.size)
+
+        // 초가 실제로 '한수쉼' (보드는 afterHan1 그대로, 차례만 CHO -> HAN) -> 패스 UCI(<초 궁><초 궁>) 추가 확인
+        val afterOppPass = tracker.observe(afterHan1, HAN, HAN, HAN)
+        val choKingIdx = afterHan1.indexOfFirst { it == PK }
+        val expectedPassUci = JanggiFen.screenMoveToUci(choKingIdx, choKingIdx, HAN)
+        assertEquals("Pass move must record CHO king pass UCI", expectedPassUci, afterOppPass.uciHistory.lastOrNull())
+        assertEquals(3, afterOppPass.uciHistory.size)
+    }
 }
 
 

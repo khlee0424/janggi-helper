@@ -234,6 +234,49 @@ class CaptureService : Service() {
         h.postDelayed(tick, delayMs)
     }
 
+    private class PonderEntry(
+        val board: IntArray,
+        val side: Int,
+        val moves: List<CandidateMove>,
+        val ponderedMs: Long,
+        val complete: Boolean,
+        val createdAtMs: Long
+    )
+
+    private val ponderLock = Any()
+    private val ponderCache = ArrayDeque<PonderEntry>(4)
+    private val PONDER_TTL_MS = 180_000L
+    @Volatile private var activePonderBoard: IntArray? = null
+    @Volatile private var lastPonderSourceBoard: IntArray? = null
+    @Volatile private var lastPredictedOppUci: String = ""
+    @Volatile private var lastKnownBottom: Int = 0
+    @Volatile private var lastKnownTurn: Int = 0
+
+    private fun storePonderEntry(entry: PonderEntry) {
+        synchronized(ponderLock) {
+            ponderCache.removeAll { it.side == entry.side && it.board.contentEquals(entry.board) }
+            ponderCache.addFirst(entry)
+            while (ponderCache.size > 3) ponderCache.removeLast()
+        }
+    }
+
+    private fun findPonderEntry(board: IntArray, side: Int): PonderEntry? {
+        val now = SystemClock.elapsedRealtime()
+        synchronized(ponderLock) {
+            ponderCache.removeAll { now - it.createdAtMs > PONDER_TTL_MS }
+            return ponderCache.firstOrNull { it.side == side && it.board.contentEquals(board) }
+        }
+    }
+
+    private fun clearPonderState() {
+        synchronized(ponderLock) { ponderCache.clear() }
+        activePonderBoard = null
+        lastPonderSourceBoard = null
+        lastPredictedOppUci = ""
+        lastKnownBottom = 0
+        lastKnownTurn = 0
+    }
+
     private var paused: Boolean
         get() = isPaused
         set(v) { isPaused = v }
@@ -253,6 +296,7 @@ class CaptureService : Service() {
                 paused = false
                 isAutoStandby = false
                 cancelCurrentSearch()
+                clearPonderState()
                 repetitionTracker.reset()
                 EngineRuntime.newGameAsync()
                 clearOverlay()
@@ -392,6 +436,7 @@ class CaptureService : Service() {
 
         tickAt = Long.MAX_VALUE
         lastBoardMs = 0L
+        clearPonderState()
         analyzer.resetState()
         repetitionTracker.reset()
     }
@@ -477,7 +522,8 @@ class CaptureService : Service() {
         val r = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
         r.setOnImageAvailableListener({
             if (isActiveForCapture()) {
-                schedule(340)
+                val oppTurn = lastKnownTurn != 0 && lastKnownBottom != 0 && lastKnownTurn != lastKnownBottom
+                schedule(if (oppTurn) 220L else 340L)
             } else {
                 // 비활성 상태에서는 surface 가 분리돼야 하지만, 경계 시점 프레임이 도착했다면 즉시 반환
                 val img = runCatching { r.acquireLatestImage() }.getOrNull()
@@ -686,6 +732,7 @@ class CaptureService : Service() {
         clearOverlay()
         val now = System.currentTimeMillis()
         if (lastBoardMs != 0L && now - lastBoardMs > 90_000L) {
+            clearPonderState()
             repetitionTracker.reset()
             EngineRuntime.newGameAsync()
             lastBoardMs = 0L
@@ -709,15 +756,20 @@ class CaptureService : Service() {
         }
         when (result) {
             is FrameAnalyzer.Result.NotBoard -> { notBoard(); schedule(1200) }
-            is FrameAnalyzer.Result.Transient -> { lastBoardMs = System.currentTimeMillis(); schedule(550) }
+            is FrameAnalyzer.Result.Transient -> { lastBoardMs = System.currentTimeMillis(); schedule(400) }
             is FrameAnalyzer.Result.Pending -> {
                 lastBoardMs = System.currentTimeMillis()
                 if (result.boardChanged) {
-                    cancelCurrentSearch()
                     analyzer.clearTurnLock()
                     clearOverlay()
+                    // 예상 응수(activePonderBoard)와 일치하는 국면이 확정 중이면 Pondering을 끊지 않고 그대로 이어감
+                    val cand = analyzer.currentCandidateBoard()
+                    val pond = activePonderBoard
+                    if (pond == null || cand == null || !pond.contentEquals(cand)) {
+                        cancelCurrentSearch()
+                    }
                 }
-                schedule(340)
+                schedule(240)
             }
             is FrameAnalyzer.Result.Unchanged -> { lastBoardMs = System.currentTimeMillis() }
             is FrameAnalyzer.Result.Stable -> {
@@ -725,15 +777,18 @@ class CaptureService : Service() {
                 GameWatchService.onBoardConfirmedInCapture()
                 val board = result.board
                 val mine = result.bottom
+                lastKnownBottom = mine
+                lastKnownTurn = result.turn
                 val snap = repetitionTracker.observe(board, mine, mine, result.turn)
                 val pos = Position(board, mine)
-                // 상대 차례에는 0% CPU로 대기(오버레이 제거, 발열/쓰로틀링 방지로 내 차례 터보 깊이 극대화)
                 if (result.turn != mine) {
-                    cancelCurrentSearch()
+                    // 상대 차례: 오버레이는 숨긴 채 상대 최선 2수 + 예상 응수 초심층 Pondering 실행
                     analyzer.clearTurnLock()
                     clearOverlay()
+                    startOpponentPonder(board.copyOf(), mine)
                     return
                 }
+                lastPonderSourceBoard = null
                 val noteParts = ArrayList<String>(3)
                 if (MoveGen.isInCheck(pos, mine)) noteParts.add("장군 방어")
                 if (snap.bannedUciMoves.isNotEmpty()) noteParts.add("반복수 자동제외 ${snap.bannedUciMoves.size}수")
@@ -742,6 +797,146 @@ class CaptureService : Service() {
         }
     }
 
+    /**
+     * 상대가 고민하는 동안 상위 예상 착수 2가지에 대해 내 초심층 필승 응수를 선행 계산해
+     * ponderCache 및 256MB 해시 테이블(TT)에 적재한다.
+     */
+    private fun startOpponentPonder(oppBoard: IntArray, mySide: Int) {
+        if (lastPonderSourceBoard?.contentEquals(oppBoard) == true) return
+        lastPonderSourceBoard = oppBoard.copyOf()
+        val oppSide = -mySide
+        val gen = ++searchGen
+        FairyStockfish.stop()
+        val watchdog = Runnable {
+            if (gen == searchGen) FairyStockfish.stop()
+        }
+        main.postDelayed(watchdog, 14_800L)
+
+        EngineRuntime.submitSearch {
+            fun isCurrent(): Boolean = gen == searchGen && isActiveForCapture()
+            try {
+                if (!isCurrent()) return@submitSearch
+                val oppBanned = repetitionTracker.computeBannedMoves(oppBoard, mySide, oppSide)
+                val oppTop = EngineRuntime.engine.searchTopMoves(
+                    position = Position(oppBoard.copyOf(), mySide),
+                    side = oppSide,
+                    timeMs = 1_100L,
+                    topK = 2,
+                    bannedUciMoves = oppBanned,
+                    fastSeedOnly = true
+                )
+                if (!isCurrent()) return@submitSearch
+
+                val oppLegal = MoveGen.legalMoves(Position(oppBoard.copyOf(), mySide), oppSide)
+                val oppCands = ArrayList<Pair<Int, Int>>(3)
+                val seenOpp = HashSet<String>(4)
+                for (mv in oppTop) {
+                    if (!mv.isPass && seenOpp.add(mv.uci)) oppCands.add(mv.from to mv.to)
+                }
+                val hintUci = lastPredictedOppUci
+                if (hintUci.isNotEmpty() && hintUci !in seenOpp) {
+                    val hp = JanggiFen.uciToScreenMove(hintUci, mySide)
+                    if (hp != null && hp.first != hp.second && makeMove(hp.first, hp.second) in oppLegal) {
+                        oppCands.add(hp)
+                    }
+                }
+                if (oppCands.isEmpty()) return@submitSearch
+
+                fun ponderReplyFor(oppFrom: Int, oppTo: Int, budgetRank1Ms: Long, budgetRank2Ms: Long) {
+                    if (!isCurrent()) return
+                    val predBoard = oppBoard.copyOf()
+                    predBoard[oppTo] = predBoard[oppFrom]
+                    predBoard[oppFrom] = 0
+                    if (MoveGen.isInCheck(Position(predBoard, mySide), oppSide)) return
+                    val legalMy = MoveGen.legalMoves(Position(predBoard, mySide), mySide)
+                    if (legalMy.isEmpty()) return
+                    val predSnap = repetitionTracker.previewAfterOpponentMove(
+                        oppBoard = oppBoard,
+                        predBoard = predBoard,
+                        oppFrom = oppFrom,
+                        oppTo = oppTo,
+                        bottom = mySide,
+                        mySide = mySide
+                    )
+                    activePonderBoard = predBoard
+                    val t0 = SystemClock.elapsedRealtime()
+                    val best1 = EngineRuntime.engine.searchSingleBest(
+                        position = Position(predBoard.copyOf(), mySide),
+                        side = mySide,
+                        timeMs = budgetRank1Ms,
+                        anchorFen = predSnap.anchorFen,
+                        uciHistory = predSnap.uciHistory,
+                        bannedUciMoves = predSnap.bannedUciMoves
+                    )
+                    val elapsed1 = SystemClock.elapsedRealtime() - t0
+                    if (best1 != null && best1.depth >= 8) {
+                        storePonderEntry(
+                            PonderEntry(
+                                board = predBoard.copyOf(),
+                                side = mySide,
+                                moves = listOf(best1.copy(rank = 1)),
+                                ponderedMs = elapsed1,
+                                complete = (legalMy.size == 1),
+                                createdAtMs = SystemClock.elapsedRealtime()
+                            )
+                        )
+                    }
+                    if (!isCurrent() || best1 == null || legalMy.size < 2) return
+                    if (best1.mateIn != null && best1.mateIn in 1..4) {
+                        storePonderEntry(
+                            PonderEntry(
+                                board = predBoard.copyOf(),
+                                side = mySide,
+                                moves = listOf(best1.copy(rank = 1)),
+                                ponderedMs = elapsed1,
+                                complete = true,
+                                createdAtMs = SystemClock.elapsedRealtime()
+                            )
+                        )
+                        return
+                    }
+                    val best2 = EngineRuntime.engine.searchSingleBest(
+                        position = Position(predBoard.copyOf(), mySide),
+                        side = mySide,
+                        timeMs = budgetRank2Ms,
+                        anchorFen = predSnap.anchorFen,
+                        uciHistory = predSnap.uciHistory,
+                        bannedUciMoves = predSnap.bannedUciMoves + best1.uci
+                    )
+                    val elapsedTot = SystemClock.elapsedRealtime() - t0
+                    val top2 = ArrayList<CandidateMove>(2)
+                    top2.add(best1.copy(rank = 1))
+                    if (best2 != null && best2.uci != best1.uci) {
+                        top2.add(best2.copy(rank = 2))
+                    }
+                    storePonderEntry(
+                        PonderEntry(
+                            board = predBoard.copyOf(),
+                            side = mySide,
+                            moves = top2,
+                            ponderedMs = elapsedTot,
+                            complete = true,
+                            createdAtMs = SystemClock.elapsedRealtime()
+                        )
+                    )
+                }
+
+                // Step P2: 1순위 예상 착수에 5.8s + 2.0s 초심층 선행 수읽기
+                ponderReplyFor(oppCands[0].first, oppCands[0].second, 5_800L, 2_000L)
+                // Step P3: 2순위 예상 착수에 3.4s + 1.2s 선행 수읽기
+                if (isCurrent() && oppCands.size >= 2) {
+                    ponderReplyFor(oppCands[1].first, oppCands[1].second, 3_400L, 1_200L)
+                }
+            } catch (_: Throwable) {
+                // 선행 탐색 실패는 무시(본 차례 탐색이 정상 수행)
+            } finally {
+                activePonderBoard = null
+                main.removeCallbacks(watchdog)
+            }
+        }
+    }
+
+    /** 단일 통합 초심층 필승 탐색: 3단계 중간 표시 없이 한 번에 최고 깊이 수읽기 결과를 출력한다. */
     private fun recommend(
         board: IntArray,
         side: Int,
@@ -752,17 +947,23 @@ class CaptureService : Service() {
         FairyStockfish.stop()
         val pos = Position(board, side)
         val inCheck = MoveGen.isInCheck(pos, side)
-        setStatus(if (inCheck) "장군 방어 수읽기 중..." else "초고수 수읽기 중...")
-        // 3단계 전체 마스터 워치독: 7.2초 상한(무한 탐색 Hang 원천 차단)
+        val preHit = findPonderEntry(board, side)
+        setStatus(
+            when {
+                inCheck -> "장군 방어 필승 수읽기 중..."
+                preHit != null -> "예상적중 · 초심층 확정 수읽기 중..."
+                else -> "초고수 필승 수읽기 중..."
+            }
+        )
         val watchdog = Runnable {
             if (gen == searchGen) FairyStockfish.stop()
         }
-        main.postDelayed(watchdog, 7_200L)
+        main.postDelayed(watchdog, 9_200L)
 
         EngineRuntime.submitSearch {
             fun isCurrent(): Boolean = gen == searchGen && isActiveForCapture()
-            fun publish(moves: List<CandidateMove>, stageTag: String, suffix: String) {
-                val fullNote = listOf(baseNote, suffix).filter { it.isNotEmpty() }.joinToString(" · ")
+            fun publish(moves: List<CandidateMove>, stageTag: String) {
+                lastPredictedOppUci = moves.firstOrNull()?.pvUci?.split(' ')?.getOrNull(1) ?: ""
                 val visuals = EngineRuntime.buildVisuals(board, moves, stageTag)
                 work?.post {
                     if (isCurrent()) analyzer.lockTurnForBoard(board, side)
@@ -772,7 +973,7 @@ class CaptureService : Service() {
                     lastOverlayVisible = true
                     lastStatusText = ""
                     overlay?.apply {
-                        state = OverlayState(visuals, fullNote)
+                        state = OverlayState(visuals, baseNote)
                         visibility = View.VISIBLE
                         invalidate()
                     }
@@ -781,34 +982,59 @@ class CaptureService : Service() {
 
             try {
                 if (!isCurrent()) return@submitSearch
-                val legalCount = MoveGen.legalMoves(Position(board.copyOf(), side), side).size
-
-                // Stage 1 (700ms): 빠른 1차 표시 (MultiPV=2)
-                val moves1 = EngineRuntime.engine.searchTopMoves(
-                    position = Position(board.copyOf(), side),
-                    side = side,
-                    timeMs = 700L,
-                    topK = 2,
-                    anchorFen = snap.anchorFen,
-                    uciHistory = snap.uciHistory,
-                    bannedUciMoves = snap.bannedUciMoves,
-                    fastSeedOnly = true
-                )
-                if (!isCurrent()) return@submitSearch
-                if (moves1.isEmpty()) {
+                // FairyStockfish.stop() 으로 직전 중단된 Ponder 가 방금 저장한 부분 결과까지 재조회
+                val hit = findPonderEntry(board, side)
+                val legal = MoveGen.legalMoves(Position(board.copyOf(), side), side)
+                if (legal.isEmpty()) {
                     setStatus(if (inCheck) "외통 (장군을 피할 수 없습니다)" else "둘 수 있는 합법수가 없습니다")
                     return@submitSearch
                 }
-                val top1Mate = moves1[0].mateIn
-                val stopAfterStage1 = legalCount <= 1 || (top1Mate != null && top1Mate in 1..3)
-                publish(moves1, if (stopAfterStage1) "최종" else "1차", if (stopAfterStage1) "" else "심층분석중")
-                if (stopAfterStage1) return@submitSearch
+                if (legal.size == 1) {
+                    val onlyMove = EngineRuntime.engine.searchTopMoves(
+                        position = Position(board.copyOf(), side),
+                        side = side,
+                        timeMs = 600L,
+                        topK = 1,
+                        anchorFen = snap.anchorFen,
+                        uciHistory = snap.uciHistory,
+                        bannedUciMoves = snap.bannedUciMoves,
+                        fastSeedOnly = true
+                    )
+                    if (!isCurrent()) return@submitSearch
+                    if (onlyMove.isNotEmpty()) publish(onlyMove, "필승")
+                    return@submitSearch
+                }
 
-                // Stage 2 (2,300ms): Split-Beam MultiPV=1 (1순위 72% + 2순위 28%, 핫 TT 공유)
-                val moves2 = EngineRuntime.engine.searchTopMoves(
+                // 상대 고민 시간에 이미 필승 외통수가 증명된 경우 즉시 출력
+                if (hit != null && hit.complete && hit.moves.firstOrNull()?.let { it.mateIn != null && it.mateIn > 0 } == true) {
+                    publish(hit.moves, "예상적중")
+                    return@submitSearch
+                }
+
+                val budgetMs: Long
+                val tag: String
+                when {
+                    hit != null && hit.complete && hit.ponderedMs >= 5_500L -> {
+                        budgetMs = 2_200L
+                        tag = "예상적중"
+                    }
+                    hit != null && hit.ponderedMs >= 1_400L -> {
+                        budgetMs = (6_400L - (hit.ponderedMs * 65L / 100L)).coerceIn(2_400L, 4_800L)
+                        tag = "예상적중"
+                    }
+                    else -> {
+                        budgetMs = 6_200L
+                        tag = "필승"
+                    }
+                }
+                if (hit != null && preHit == null) {
+                    setStatus("예상적중 · 초심층 확정 수읽기 중...")
+                }
+
+                val freshMoves = EngineRuntime.engine.searchTopMoves(
                     position = Position(board.copyOf(), side),
                     side = side,
-                    timeMs = 2_300L,
+                    timeMs = budgetMs,
                     topK = 2,
                     anchorFen = snap.anchorFen,
                     uciHistory = snap.uciHistory,
@@ -816,38 +1042,31 @@ class CaptureService : Service() {
                     fastSeedOnly = false
                 )
                 if (!isCurrent()) return@submitSearch
-                val base2 = if (moves2.isNotEmpty()) moves2 else moves1
-                val top2 = base2[0]
-                val gap = if (base2.size >= 2) top2.scoreCp - base2[1].scoreCp else 999
-                val skipStage3 = top2.mateIn != null ||
-                    top2.proGames >= 15 ||
-                    (top2.move == moves1[0].move && top2.depth >= 19 && gap >= 120)
-                if (skipStage3) {
-                    publish(base2, "최종", "")
-                    return@submitSearch
-                }
-                publish(base2, "심층", "초심층검증중")
 
-                // Stage 3 (2,500ms): 순수 단일빔 MultiPV=1 초심층 재검증 (핫 TT 활용)
-                val best3 = EngineRuntime.engine.searchSingleBest(
-                    position = Position(board.copyOf(), side),
-                    side = side,
-                    timeMs = 2_500L,
-                    anchorFen = snap.anchorFen,
-                    uciHistory = snap.uciHistory,
-                    bannedUciMoves = snap.bannedUciMoves
-                )
-                if (!isCurrent()) return@submitSearch
-                val finalMoves = if (best3 != null) {
-                    if (best3.move == base2[0].move) {
-                        listOfNotNull(best3.copy(rank = 1), base2.getOrNull(1))
+                val finalMoves = if (hit != null && hit.moves.isNotEmpty()) {
+                    if (freshMoves.isEmpty()) {
+                        hit.moves
+                    } else if (freshMoves[0].move == hit.moves[0].move &&
+                        hit.moves[0].depth > freshMoves[0].depth &&
+                        freshMoves[0].mateIn == null
+                    ) {
+                        val r1 = freshMoves[0].copy(rank = 1, depth = hit.moves[0].depth)
+                        val r2 = freshMoves.getOrNull(1) ?: hit.moves.firstOrNull { it.move != r1.move }?.copy(rank = 2)
+                        listOfNotNull(r1, r2)
+                    } else if (freshMoves.size < 2) {
+                        val r2 = hit.moves.firstOrNull { it.move != freshMoves[0].move }?.copy(rank = 2)
+                        listOfNotNull(freshMoves[0].copy(rank = 1), r2)
                     } else {
-                        listOf(best3.copy(rank = 1), base2[0].copy(rank = 2))
+                        freshMoves
                     }
                 } else {
-                    base2
+                    freshMoves
                 }
-                publish(finalMoves, "최종", "")
+                if (finalMoves.isEmpty()) {
+                    setStatus(if (inCheck) "외통 (장군을 피할 수 없습니다)" else "둘 수 있는 합법수가 없습니다")
+                    return@submitSearch
+                }
+                publish(finalMoves, tag)
             } catch (_: Throwable) {
                 if (isCurrent()) {
                     work?.post { analyzer.resetState(); schedule(500) }

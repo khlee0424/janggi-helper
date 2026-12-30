@@ -728,5 +728,165 @@ class CoreTest {
         assertNull(GridInfo.parse("bad,input"))
         assertNotNull(GridInfo.parse("720,1390,36,240,80.5,71.2,0.28"))
     }
+
+    private fun renderPassOverlay(
+        base: Frame,
+        g: Grid,
+        text: String,
+        style: String,
+        fontName: String = "Noto Sans CJK KR",
+        yCenterFrac: Float = 0.45f
+    ): Frame {
+        val w = base.width
+        val h = base.height
+        val biCls = Class.forName("java.awt.image.BufferedImage")
+        val bi = biCls.getConstructor(Int::class.javaPrimitiveType, Int::class.javaPrimitiveType, Int::class.javaPrimitiveType)
+            .newInstance(w, h, 2) // TYPE_INT_ARGB = 2
+        val px = IntArray(w * h) { base.pixel(it % w, it / w) }
+        biCls.getMethod(
+            "setRGB",
+            Int::class.javaPrimitiveType, Int::class.javaPrimitiveType,
+            Int::class.javaPrimitiveType, Int::class.javaPrimitiveType,
+            IntArray::class.java, Int::class.javaPrimitiveType, Int::class.javaPrimitiveType
+        ).invoke(bi, 0, 0, w, h, px, 0, w)
+
+        val g2 = biCls.getMethod("createGraphics").invoke(bi)
+        val g2Cls = Class.forName("java.awt.Graphics2D")
+        val rhCls = Class.forName("java.awt.RenderingHints")
+        val setHint = g2Cls.getMethod("setRenderingHint", rhCls.getField("KEY_TEXT_ANTIALIASING").type, Any::class.java)
+        setHint.invoke(g2, rhCls.getField("KEY_TEXT_ANTIALIASING").get(null), rhCls.getField("VALUE_TEXT_ANTIALIAS_ON").get(null))
+        setHint.invoke(g2, rhCls.getField("KEY_ANTIALIASING").get(null), rhCls.getField("VALUE_ANTIALIAS_ON").get(null))
+
+        val cell = minOf(g.dx, g.dy)
+        val fontSize = (cell * 0.78f).toInt().coerceAtLeast(16)
+        val fontCls = Class.forName("java.awt.Font")
+        val font = fontCls.getConstructor(String::class.java, Int::class.javaPrimitiveType, Int::class.javaPrimitiveType)
+            .newInstance(fontName, 1, fontSize) // BOLD = 1
+        g2Cls.getMethod("setFont", fontCls).invoke(g2, font)
+
+        val fm = g2Cls.getMethod("getFontMetrics").invoke(g2)
+        val fmCls = Class.forName("java.awt.FontMetrics")
+        val tw = fmCls.getMethod("stringWidth", String::class.java).invoke(fm, text) as Int
+        val ascent = fmCls.getMethod("getAscent").invoke(fm) as Int
+        val descent = fmCls.getMethod("getDescent").invoke(fm) as Int
+        val th = ascent + descent
+        val cx = g.cx(4).toInt()
+        val cy = (h * yCenterFrac).toInt()
+        val tx = cx - tw / 2
+        val ty = cy + ascent / 2 - descent / 2
+
+        val colorCls = Class.forName("java.awt.Color")
+        val colorCtor = colorCls.getConstructor(
+            Int::class.javaPrimitiveType, Int::class.javaPrimitiveType,
+            Int::class.javaPrimitiveType, Int::class.javaPrimitiveType
+        )
+        val setColor = g2Cls.getMethod("setColor", colorCls)
+        val fillRoundRect = g2Cls.getMethod(
+            "fillRoundRect",
+            Int::class.javaPrimitiveType, Int::class.javaPrimitiveType,
+            Int::class.javaPrimitiveType, Int::class.javaPrimitiveType,
+            Int::class.javaPrimitiveType, Int::class.javaPrimitiveType
+        )
+        val drawString = g2Cls.getMethod("drawString", String::class.java, Int::class.javaPrimitiveType, Int::class.javaPrimitiveType)
+
+        when (style) {
+            "dark_pill" -> {
+                val padX = (cell * 0.45f).toInt()
+                val padY = (cell * 0.25f).toInt()
+                setColor.invoke(g2, colorCtor.newInstance(24, 24, 28, 228))
+                fillRoundRect.invoke(g2, tx - padX, cy - th / 2 - padY, tw + padX * 2, th + padY * 2, padY * 2, padY * 2)
+                setColor.invoke(g2, colorCtor.newInstance(255, 255, 255, 255))
+                drawString.invoke(g2, text, tx, ty)
+            }
+            "light_pill" -> {
+                val padX = (cell * 0.45f).toInt()
+                val padY = (cell * 0.25f).toInt()
+                setColor.invoke(g2, colorCtor.newInstance(248, 248, 250, 245))
+                fillRoundRect.invoke(g2, tx - padX, cy - th / 2 - padY, tw + padX * 2, th + padY * 2, padY * 2, padY * 2)
+                setColor.invoke(g2, colorCtor.newInstance(30, 30, 35, 255))
+                drawString.invoke(g2, text, tx, ty)
+            }
+            "floating_outline" -> {
+                val stroke = (cell * 0.08f).toInt().coerceAtLeast(2)
+                setColor.invoke(g2, colorCtor.newInstance(15, 15, 20, 255))
+                for (dy in -stroke..stroke) {
+                    for (dx in -stroke..stroke) {
+                        if (dx * dx + dy * dy <= stroke * stroke) {
+                            drawString.invoke(g2, text, tx + dx, ty + dy)
+                        }
+                    }
+                }
+                setColor.invoke(g2, colorCtor.newInstance(255, 224, 64, 255))
+                drawString.invoke(g2, text, tx, ty)
+            }
+        }
+        g2Cls.getMethod("dispose").invoke(g2)
+        val out = IntArray(w * h)
+        biCls.getMethod(
+            "getRGB",
+            Int::class.javaPrimitiveType, Int::class.javaPrimitiveType,
+            Int::class.javaPrimitiveType, Int::class.javaPrimitiveType,
+            IntArray::class.java, Int::class.javaPrimitiveType, Int::class.javaPrimitiveType
+        ).invoke(bi, 0, 0, w, h, out, 0, w)
+        return ArrayFrame(w, h, out)
+    }
+
+    @Test fun detectCenterPassTextRecognizesAllStylesAndRejectsNegatives() {
+        for (name in listOf("start.jpg", "start_mid.jpg", "start_big.jpg")) {
+            val f = frame(name)
+            val g = Vision.detectGrid(f).first!!
+            assertFalse("Clean $name must not trigger pass text", Vision.detectCenterPassText(f, g))
+        }
+
+        val start = frame("start.jpg")
+        val sg = Vision.detectGrid(start).first!!
+        val refThumb = Vision.captureCenterRoiThumb(start, sg)!!
+        val initBoard = Layouts.initial("EHEH", "EHEH", HAN)
+
+        for (word in listOf("한수쉼", "한수 쉼")) {
+            for (style in listOf("dark_pill", "light_pill", "floating_outline")) {
+                val ov = renderPassOverlay(start, sg, word, style)
+                assertTrue(
+                    "Must detect '$word' ($style) on start.jpg",
+                    Vision.detectCenterPassText(ov, sg, initBoard, refThumb.first, refThumb.second, refThumb.third)
+                )
+            }
+        }
+        // 다른 폰트(WenQuanYi Zen Hei) 및 refThumb 없는 단일 프레임 검출 확인
+        val wqyOv = renderPassOverlay(start, sg, "한수쉼", "dark_pill", fontName = "WenQuanYi Zen Hei")
+        assertTrue("Must detect WenQuanYi Zen Hei 한수쉼 without refThumb", Vision.detectCenterPassText(wqyOv, sg, initBoard))
+
+        // 고해상도(start_big.jpg) 중앙 기물 위(row 3.5)에 겹쳐진 '한수 쉼' 검출 확인
+        val big = frame("start_big.jpg")
+        val bg = Vision.detectGrid(big).first!!
+        val bigRef = Vision.captureCenterRoiThumb(big, bg)!!
+        val bigOv = renderPassOverlay(big, bg, "한수 쉼", "floating_outline", yCenterFrac = 0.42f)
+        assertTrue(
+            "Must detect floating 한수 쉼 over center pieces on start_big.jpg",
+            Vision.detectCenterPassText(bigOv, bg, initBoard, bigRef.first, bigRef.second, bigRef.third)
+        )
+
+        // 비-패스 텍스트는 절대 오탐지하면 안 됨
+        for (neg in listOf("장군", "멍군", "빅장", "외통", "동일수 반복 금지")) {
+            for (style in listOf("dark_pill", "light_pill", "floating_outline")) {
+                val ov = renderPassOverlay(start, sg, neg, style)
+                assertFalse(
+                    "Negative word '$neg' ($style) must NOT trigger pass text",
+                    Vision.detectCenterPassText(ov, sg, initBoard, refThumb.first, refThumb.second, refThumb.third)
+                )
+            }
+        }
+    }
+
+    @Test fun candidateMoveCarriesPvUciForPondering() {
+        val engine = Engine()
+        val pos = Position(Layouts.initial("EHEH", "EHEH", CHO), CHO)
+        val moves = engine.searchTopMoves(pos, CHO, timeMs = 800L, topK = 1, fastSeedOnly = true)
+        assertTrue("Expected at least 1 move", moves.isNotEmpty())
+        val first = moves[0]
+        assertTrue("pvUci must not be empty", first.pvUci.isNotBlank())
+        assertTrue("pvUci must start with first move uci '${first.uci}', got '${first.pvUci}'", first.pvUci.startsWith(first.uci))
+    }
 }
+
 

@@ -784,4 +784,522 @@ object Vision {
         for (k in 0 until 16) if (cnt[k] > 0) tm[k] = FloatArray(sum[k].size) { sum[k][it] / cnt[k] }
         return tm
     }
+
+    // ---------- 상대 '한수쉼' / '한수 쉼' 중앙 텍스트 및 하단 HUD 차례 감지 ----------
+
+    private const val PASS_TPL_W = 36
+    private const val PASS_TPL_H = 12
+    private const val PASS_TPL_N = PASS_TPL_W * PASS_TPL_H
+    private const val PASS_CORR_THR = 0.52f
+
+    private val passTemplates: Array<FloatArray> by lazy {
+        val b64List = arrayOf(
+            // 한수쉼 (NotoSansBold / NotoSansReg / NotoSerifBold)
+            "y8vLJBLLy8sSNt3Ly8vLy8vrC+vLy8vLy8vLy+sL68vLyyQ2CBQUQjkUFPwhS+HLy8vLy8sUSxrLy8vLy8vLyxFLJMvLyzZLFycnJycnJwghS+HLy8vLy+1CS0Xey8vLy8vL7UI/SBHVyzZLy+EdNjIS3cshSwTvy8vT+kBECEA9AdPLy9YkSDbkIUs93TZL3UA9/QREL88hS0s2ywtISyvky+EyS0gWy8sBCM/Ly+H60zZL80sdy84wSN4hS/Dby+cO9s7Ly8vR8w7qywInJycnLTk8BTZL1S1IJC1LF8shS+HL5BQUFBQUFBQUFBQU2PAUFCpLJ/zw2DZLy9YEHRn9z8shS+HL7zY2NjZAS0A2NjY23cvL5CFLIfb29ggIy9ohEsvLy8sSNt3Ly8vLy8sLSwvLy8vLy8vLIUtLS0tLS0tLy+FLNsvLy8vLy8vLy8vLy8sLSwvLy8vLy8vLIUvw3t7e3jlLy+FLRScnJycnJwjLy8vLy8sLSwvLy8vLy8vLIUsdFBQUFEJLy9ohISEhISEhIQTLy8vLy8sBNgHLy8vLy8vLDzY2NjY2NjYy",
+            "19fXOiHX19cIU9fX19fX19fXIePX19fX19fX19cZBNfX1+9oHiwsV0wsLAEIU9fX19fX19febPrX19fX19fX19dBKNfX1+9sAAgICAgICO8IU9fX19fX19cdZDbb19fX19fX1w1TUwDX1+9s1/46QUEz4dcIV+zo19fX5SVT90g679fX19f6N1D6/kg69+9s51sI19shKtcIaFM+1/guVzrv1+MqWzYE19cEEd/X198E5+9s+lre19f+PtcIU9fX1/MX89fX19fX7BD+1/MsLCwsN0E3MPds3jdFGh5MBdcIU9fX3gEBAQEBAQEBAQEB3uUBAQFIGuzh1+9s19v8GRXv19cIU9fX5zo6Ojo6bEM6Ojo659fX3+9DGe/v7/QI19cw99fX19cBQdfX19fX19fXbO/X19fX19fXCGVBQUFBQUhs19dTCNfX19fX19fX19fX19fXbO/X19fX19fXCFPX19fX1+9s19dTJQEBAQEBAezX19fX19fXbO/X19fX19fXCFfs7Ozs7AFs19cqOjo6Ojo6OgjX19fX19fXaOvX19fX19fXAFNTU1NTU1NT",
+            "1dju39XV1R9aH9XV1dXV1dXqCuHV1dXV1dXV1dz63NXVG1Uo1dg9amon1dU9P9XV1dXV1dXjX17f1dXV1dXV1d9NWOHV1T9RBwcHBwcOKAc4P9XV1dXV1dUjakHj1dXV1dXV1fhmUeXV1T9R+iofMTAHB/g4P9XV1dXV2ChcDhtOQRjZ1dXV8lEoDlFc+j9R1fFRTklV/tU4Tg8f7tXyPyzn1dXYB0ow1dURNPXV1dX/7j9R1TVN2NU1SdU4VR8f6t8T49XV1dXV1dXV1fIHBwcbHyw4SVxR1SNe8eVKONU4P9XV4ScfHx8fHx8fMD9RHOEuQS5RTv7n1So01dwbSk0j4dU4NdXV1fgfDgcHXDgHBwcH9dXV1dU4ONXV1Qr61dXuHw/c1dUwGNXV1dXV1dXVVR/V1dXV1dXV1f9mX1FRUWNB1dXZLmrq1dXV1dXV1dXV1dXVVR/V1dXV1dXV1dU4P9XV1VUs1dXVFWoYBwcPNRPV1dXV1dXVVQ/V1dXV1dXV1dU0TgcHC18k1dXV3xsfHx8fHwLV1dXV1dXVH+rV1dXV1dXV1dUTPx8fHx8C",
+            // 한수 쉼 (NotoSansBold / NotoSansReg / NotoSerifBold)
+            "0NDvPO/Q0P484NDQ0NDQ4xHx0NDQ0NDQ0NDQ0ND7EdrQ0B08DhoqUSoaDghR49DQ0NDQ/VEg0NDQ0NDQ0NDQ0NAtUfjQ0C1RHS0tLS0tHQhR49DQ0NDYMlFL49DQ0NDQ0NDQ0wpORTft0C1R0OwtPC340AhRCOnQ0OYtURdHQwLT0NDQ0NDaMFEu8UJO/i1R4kgw+y1O4ghRURrQPFFF/tDmOFFI8tDQ0NDQCPvQ0NcC4y1R+FEF0AJR+AhR89vQBQrg0NDQ1/sS1tDQ0NAALS0tLTo/Ii1R2jdEJUQ/2ghR49D1GhoaGhoaGhoaBdDQ0NDwGhg5URL45S1R0OAUJhTi0AhR49AGPDw8QlFHPDw8HdDQ0NDQ0PI1UQj7+wsN0Okm9dDQ0P484NDQ0NDQ9VER0NDQ0NDQ0NDQ0D9RUVFRUVFR0PVRCNDQ0NDQ0NDQ0NDQ9VER0NDQ0NDQ0NDQ0D8/4+Pj4zJR0PVRPC0tLS0tBdDQ0NDQ9VER0NDQ0NDQ0NDQ0D9IGhoaGkJR0OkmJiYmJiYmAtDQ0NDQ7zwG0NDQ0NDQ0NDQ0Co8PDw8PDw4",
+            "2trvcdra2vNY2tra2tra2hnv2tra2tra2tra2troO+ba2u9tIjA6cTAwGPNY2tra2tra2l8O2tra2tra2tra2tr2cfra2u9xBAwMDAwM/vNY2tra2traCGlC3dra2tra2tra2t40VEfe2u9x2ghDRkIF2vNc7+ba2t0RXP5ANuja2tra2tra/kpA6SVNDu9x61jz2vdU5fNtWCLaFUpRANrlNFwu7Nra2traCAzd2tr39+9x/kza2t1S8/NY2traDAvg2tra2vce5tra2trzMDAwMEJCOgVx4UA2Gz893fNY2troBQUFBQUFBQUF+dra2trmBQUVYvPs2u9x2uEJJQTd2vNY2tr7Pz8/P2lNPz8/Itra2tra2uYFX/Pz8/cM2ukz2tra2u9G2tra2tra2lgF2tra2tra2tra2iVfRkZGRkxx2u9c2tra2tra2tra2tra2lgF2tra2tra2tra2iUw2tra2u9x2u9iBQUFBQUF7Nra2tra2lgF2tra2tra2tra2iU67+/v7wJx2ug/Pz8/Pz8/Bdra2tra2lgB2tra2tra2tra2hlYWFhYWFhY",
+            "2N/x29jY/F4k2NjY2NjY4xLq2NjY2NjY2NjY2Njt7djYA1sz2OZbcW3q2CdF2NjY2NjY21Rm49jY2NjY2NjY2NgDcR3Y2C9bCwsLCwskJCtF2NjY2NjYEnFM5tjY2NjY2NjY2NgocR3Y2C9bBy8oPiALCydF2NjY2NgHZh0ZVEEO2NjY2NjY2AteDjZpHS9b2ANeRV4v2yRUFiTj2x1E9djY2xJbC9jY2NjYFi7m2NjtAC9b2FAr2Phx/CRbJCDf+ADY2NjY2NjY2NjY2NjxCwsSJCg+TF5b2D5F4xZp7SRF2NgAKCQkJCQkJDZJTvHY2NjjM0Q2cSj12xlB2OYzV0UA2CQ62NjbEh0LC1RFCwsLC+PY2NjY2NjtcfzY2AAH2NgDIPXY2B4d2NjY2NjY2EUv2NjY2NjY2NjY2NgvcVtXV2ZM2NjmVy/Y2NjY2NjY2NjY2EUv2NjY2NjY2NjY2NjtcQPY2EU62NjYRUkLCxE6DtjY2NjY2EUg2NjY2NjY2NjY2NjqbSgLC1cz2NjY+CQkJCQkANjY2NjY2Bb42NjY2NjY2NjY2NjYRS8kJCQL"
+        )
+        val dec = java.util.Base64.getDecoder()
+        Array(b64List.size) { idx ->
+            val bytes = dec.decode(b64List[idx])
+            val v = FloatArray(bytes.size) { bytes[it].toFloat() / 1000f }
+            normalizeZeroMean(v)
+        }
+    }
+
+    private fun normalizeZeroMean(v: FloatArray): FloatArray {
+        var mean = 0f
+        for (x in v) mean += x
+        mean /= v.size
+        var ss = 0f
+        for (i in v.indices) {
+            val d = v[i] - mean
+            v[i] = d
+            ss += d * d
+        }
+        val inv = if (ss > 1e-6f) 1f / kotlin.math.sqrt(ss) else 0f
+        for (i in v.indices) v[i] *= inv
+        return v
+    }
+
+    private fun centerRoiBounds(f: Frame, g: Grid): IntArray? {
+        if (f.width < 80 || f.height < 80 || g.dx < 8f || g.dy < 8f) return null
+        val rx0 = (g.x0 + 1.0f * g.dx).toInt().coerceIn(0, f.width - 1)
+        val rx1 = (g.x0 + 7.0f * g.dx).toInt().coerceIn(0, f.width - 1)
+        val ry0 = (g.y0 + 2.8f * g.dy).toInt().coerceIn(0, f.height - 1)
+        val ry1 = max(g.y0 + 7.0f * g.dy, min(f.height - 4f, f.height * 0.62f)).toInt().coerceIn(0, f.height - 1)
+        val st = max(1, (min(g.dx, g.dy) / 28f).roundToInt())
+        val mw = (rx1 - rx0) / st + 1
+        val mh = (ry1 - ry0) / st + 1
+        if (mw < 24 || mh < 12) return null
+        return intArrayOf(rx0, ry0, rx1, ry1, st, mw, mh)
+    }
+
+    /** 보드 중앙 ROI 저해상도 RGB 썸네일 캡처 (한수쉼 차분 감지용) */
+    fun captureCenterRoiThumb(f: Frame, g: Grid, outBuf: IntArray? = null): Triple<IntArray, Int, Int>? {
+        val b = centerRoiBounds(f, g) ?: return null
+        val rx0 = b[0]; val ry0 = b[1]; val st = b[4]; val mw = b[5]; val mh = b[6]
+        val total = mw * mh
+        val buf = if (outBuf != null && outBuf.size == total) outBuf else IntArray(total)
+        var di = 0
+        for (y in 0 until mh) {
+            val fy = ry0 + y * st
+            for (x in 0 until mw) {
+                buf[di++] = f.pixel(rx0 + x * st, fy)
+            }
+        }
+        return Triple(buf, mw, mh)
+    }
+
+    private fun longestTrueRunRange(flags: BooleanArray): IntArray? {
+        val gapMax = max(1, flags.size / 18)
+        val f = flags.copyOf()
+        var i = 0
+        while (i < f.size) {
+            if (!f[i]) {
+                var j = i
+                while (j < f.size && !f[j]) j++
+                if (i > 0 && j < f.size && j - i <= gapMax) {
+                    for (k in i until j) f[k] = true
+                }
+                i = j
+            } else i++
+        }
+        var bs = -1; var bl = 0; var s = -1
+        for (k in 0..f.size) {
+            val on = k < f.size && f[k]
+            if (on && s < 0) s = k
+            if (!on && s >= 0) {
+                if (k - s > bl) { bl = k - s; bs = s }
+                s = -1
+            }
+        }
+        return if (bs < 0) null else intArrayOf(bs, bs + bl - 1)
+    }
+
+    private fun tightBand(mask: BooleanArray, mw: Int, mh: Int, minRowFrac: Float, minColFrac: Float): IntArray? {
+        var x0 = mw; var x1 = -1; var y0 = mh; var y1 = -1
+        val rowThr = max(2, (mw * minRowFrac).toInt())
+        for (y in 0 until mh) {
+            var cnt = 0
+            val ro = y * mw
+            for (x in 0 until mw) if (mask[ro + x]) cnt++
+            if (cnt >= rowThr) {
+                if (y < y0) y0 = y
+                if (y > y1) y1 = y
+            }
+        }
+        if (y1 < y0) return null
+        val colThr = max(2, ((y1 - y0 + 1) * minColFrac).toInt())
+        for (x in 0 until mw) {
+            var cnt = 0
+            for (y in y0..y1) if (mask[y * mw + x]) cnt++
+            if (cnt >= colThr) {
+                if (x < x0) x0 = x
+                if (x > x1) x1 = x
+            }
+        }
+        if (x1 < x0) return null
+        return intArrayOf(x0, y0, x1, y1)
+    }
+
+    private fun normalizePassVec(v: FloatArray): FloatArray? {
+        var mean = 0f
+        for (x in v) mean += x
+        mean /= v.size
+        var ss = 0f
+        for (i in v.indices) {
+            val d = v[i] - mean
+            v[i] = d
+            ss += d * d
+        }
+        if (ss < 1e-4f) return null
+        val inv = 1f / kotlin.math.sqrt(ss)
+        for (i in v.indices) v[i] *= inv
+        return v
+    }
+
+    private fun matchesPassGlyph(
+        fgMask: BooleanArray,
+        mw: Int,
+        bx0: Int,
+        by0: Int,
+        bx1: Int,
+        by1: Int,
+        rx0: Int,
+        st: Int,
+        g: Grid,
+        cellRoi: Float
+    ): Boolean {
+        if (bx1 <= bx0 || by1 <= by0) return false
+        val rawW = bx1 - bx0 + 1
+        val rawH = by1 - by0 + 1
+        val rowThr = max(2, rawW / 36)
+        val colThr = max(2, rawH / 10)
+        var ty0 = by1 + 1; var ty1 = by0 - 1
+        for (y in by0..by1) {
+            var c = 0
+            val ro = y * mw
+            for (x in bx0..bx1) if (fgMask[ro + x]) c++
+            if (c >= rowThr) {
+                if (y < ty0) ty0 = y
+                if (y > ty1) ty1 = y
+            }
+        }
+        if (ty1 <= ty0) return false
+        var tx0 = bx1 + 1; var tx1 = bx0 - 1
+        for (x in bx0..bx1) {
+            var c = 0
+            for (y in ty0..ty1) if (fgMask[y * mw + x]) c++
+            if (c >= colThr) {
+                if (x < tx0) tx0 = x
+                if (x > tx1) tx1 = x
+            }
+        }
+        if (tx1 <= tx0) return false
+
+        val tw = tx1 - tx0 + 1
+        val th = ty1 - ty0 + 1
+        if (tw < 1.15f * cellRoi || tw > 6.3f * cellRoi) return false
+        if (th < 0.26f * cellRoi || th > 1.90f * cellRoi) return false
+        val aspect = tw.toFloat() / th.toFloat()
+        if (aspect !in 2.10f..4.35f) return false
+
+        val centerXScreen = rx0 + ((tx0 + tx1) * 0.5f) * st
+        if (abs(centerXScreen - g.cx(4)) > 1.15f * min(g.dx, g.dy)) return false
+
+        var totOn = 0
+        val t1End = tx0 + tw / 3
+        val t2End = tx0 + (tw * 2) / 3
+        var third0 = 0; var third1 = 0; var third2 = 0
+        var c0 = 0; var c1 = 0; var c2 = 0
+        for (y in ty0..ty1) {
+            val ro = y * mw
+            for (x in tx0..tx1) {
+                val on = fgMask[ro + x]
+                if (on) totOn++
+                when {
+                    x < t1End -> { c0++; if (on) third0++ }
+                    x < t2End -> { c1++; if (on) third1++ }
+                    else -> { c2++; if (on) third2++ }
+                }
+            }
+        }
+        val density = totOn.toFloat() / (tw * th).coerceAtLeast(1)
+        if (density !in 0.13f..0.70f) return false
+        if (c0 == 0 || third0.toFloat() / c0 < 0.09f) return false
+        if (c1 == 0 || third1.toFloat() / c1 < 0.09f) return false
+        if (c2 == 0 || third2.toFloat() / c2 < 0.09f) return false
+
+        val vec = FloatArray(PASS_TPL_N)
+        for (gy in 0 until PASS_TPL_H) {
+            val fy0 = ty0 + (gy * th).toFloat() / PASS_TPL_H
+            val fy1 = ty0 + ((gy + 1) * th).toFloat() / PASS_TPL_H
+            val iy0 = fy0.toInt().coerceIn(ty0, ty1)
+            val iy1 = (kotlin.math.ceil(fy1).toInt() - 1).coerceIn(iy0, ty1)
+            for (gx in 0 until PASS_TPL_W) {
+                val fx0 = tx0 + (gx * tw).toFloat() / PASS_TPL_W
+                val fx1 = tx0 + ((gx + 1) * tw).toFloat() / PASS_TPL_W
+                val ix0 = fx0.toInt().coerceIn(tx0, tx1)
+                val ix1 = (kotlin.math.ceil(fx1).toInt() - 1).coerceIn(ix0, tx1)
+                var s = 0
+                var c = 0
+                for (yy in iy0..iy1) {
+                    val ro = yy * mw
+                    for (xx in ix0..ix1) {
+                        if (fgMask[ro + xx]) s++
+                        c++
+                    }
+                }
+                vec[gy * PASS_TPL_W + gx] = s.toFloat() / c.coerceAtLeast(1)
+            }
+        }
+        val norm = normalizePassVec(vec) ?: return false
+        var best = -1f
+        for (tpl in passTemplates) {
+            var dot = 0f
+            for (i in 0 until PASS_TPL_N) dot += norm[i] * tpl[i]
+            if (dot > best) best = dot
+        }
+        return best >= PASS_CORR_THR
+    }
+
+    /**
+     * 화면 중앙에 상대방의 '한수쉼' / '한수 쉼' 알림(어두운 토스트·밝은 배너·외곽선 플로팅 글자·이전 대비 차분)이
+     * 표시되어 있는지 판별한다.
+     */
+    fun detectCenterPassText(
+        f: Frame,
+        g: Grid,
+        knownBoard: IntArray? = null,
+        refThumb: IntArray? = null,
+        refW: Int = 0,
+        refH: Int = 0
+    ): Boolean {
+        val b = centerRoiBounds(f, g) ?: return false
+        val rx0 = b[0]; val ry0 = b[1]; val st = b[4]; val mw = b[5]; val mh = b[6]
+        val cellRoi = min(g.dx, g.dy) / st
+        val total = mw * mh
+        val cur = IntArray(total)
+        val lum = FloatArray(total)
+        var di = 0
+        for (y in 0 until mh) {
+            val fy = ry0 + y * st
+            for (x in 0 until mw) {
+                val p = f.pixel(rx0 + x * st, fy)
+                cur[di] = p
+                lum[di] = Px.lum(p)
+                di++
+            }
+        }
+
+        val cxMid0 = (mw * 0.20f).toInt()
+        val cxMid1 = (mw * 0.80f).toInt()
+        val cxMidN = (cxMid1 - cxMid0 + 1).coerceAtLeast(1)
+
+        // 채널 1) 어두운 토스트/배너 위 밝은 글자
+        run {
+            val rowHas = BooleanArray(mh)
+            for (y in 0 until mh) {
+                var cnt = 0
+                val ro = y * mw
+                for (x in cxMid0..cxMid1) {
+                    val p = cur[ro + x]
+                    if (lum[ro + x] < 110f && !Px.isTan(p)) cnt++
+                }
+                rowHas[y] = cnt >= 0.22f * cxMidN
+            }
+            val yr = longestTrueRunRange(rowHas)
+            if (yr != null) {
+                val ph = yr[1] - yr[0] + 1
+                if (ph in (0.36f * cellRoi).toInt()..(2.65f * cellRoi).toInt()) {
+                    val colHas = BooleanArray(mw)
+                    for (x in 0 until mw) {
+                        var cnt = 0
+                        for (y in yr[0]..yr[1]) {
+                            val idx = y * mw + x
+                            if (lum[idx] < 110f && !Px.isTan(cur[idx])) cnt++
+                        }
+                        colHas[x] = cnt >= 0.35f * ph
+                    }
+                    val xr = longestTrueRunRange(colHas)
+                    if (xr != null) {
+                        val pw = xr[1] - xr[0] + 1
+                        if (pw in (1.35f * cellRoi).toInt()..(6.6f * cellRoi).toInt()) {
+                            val mx = max(2, pw / 14)
+                            val my = max(2, ph / 8)
+                            val ix0 = (xr[0] + mx).coerceAtMost(xr[1])
+                            val ix1 = (xr[1] - mx).coerceAtLeast(ix0)
+                            val iy0 = (yr[0] + my).coerceAtMost(yr[1])
+                            val iy1 = (yr[1] - my).coerceAtLeast(iy0)
+                            val fg = BooleanArray(total)
+                            for (y in iy0..iy1) {
+                                val ro = y * mw
+                                for (x in ix0..ix1) {
+                                    val p = cur[ro + x]
+                                    fg[ro + x] = lum[ro + x] > 148f || (red(p) > 195 && grn(p) > 155)
+                                }
+                            }
+                            if (matchesPassGlyph(fg, mw, ix0, iy0, ix1, iy1, rx0, st, g, cellRoi)) return true
+                        }
+                    }
+                }
+            }
+        }
+
+        // 채널 2) 밝은/흰색 토스트/배너 위 어두운 글자
+        run {
+            val rowHas = BooleanArray(mh)
+            for (y in 0 until mh) {
+                var cnt = 0
+                val ro = y * mw
+                for (x in cxMid0..cxMid1) {
+                    val p = cur[ro + x]
+                    val r = red(p); val gg = grn(p); val bb = blu(p)
+                    if (lum[ro + x] > 195f && max(r, max(gg, bb)) - min(r, min(gg, bb)) < 42) cnt++
+                }
+                rowHas[y] = cnt >= 0.22f * cxMidN
+            }
+            val yr = longestTrueRunRange(rowHas)
+            if (yr != null) {
+                val ph = yr[1] - yr[0] + 1
+                if (ph in (0.36f * cellRoi).toInt()..(2.35f * cellRoi).toInt()) {
+                    val colHas = BooleanArray(mw)
+                    for (x in 0 until mw) {
+                        var cnt = 0
+                        for (y in yr[0]..yr[1]) {
+                            val idx = y * mw + x
+                            val p = cur[idx]
+                            val r = red(p); val gg = grn(p); val bb = blu(p)
+                            if (lum[idx] > 195f && max(r, max(gg, bb)) - min(r, min(gg, bb)) < 42) cnt++
+                        }
+                        colHas[x] = cnt >= 0.35f * ph
+                    }
+                    val xr = longestTrueRunRange(colHas)
+                    if (xr != null) {
+                        val pw = xr[1] - xr[0] + 1
+                        if (pw in (1.35f * cellRoi).toInt()..(6.6f * cellRoi).toInt()) {
+                            val mx = max(2, pw / 14)
+                            val my = max(2, ph / 8)
+                            val ix0 = (xr[0] + mx).coerceAtMost(xr[1])
+                            val ix1 = (xr[1] - mx).coerceAtLeast(ix0)
+                            val iy0 = (yr[0] + my).coerceAtMost(yr[1])
+                            val iy1 = (yr[1] - my).coerceAtLeast(iy0)
+                            val fg = BooleanArray(total)
+                            for (y in iy0..iy1) {
+                                val ro = y * mw
+                                for (x in ix0..ix1) {
+                                    fg[ro + x] = lum[ro + x] < 120f
+                                }
+                            }
+                            if (matchesPassGlyph(fg, mw, ix0, iy0, ix1, iy1, rx0, st, g, cellRoi)) return true
+                        }
+                    }
+                }
+            }
+        }
+
+        // 채널 3) 보드 위에 배경 없이 직접 떠 있는 외곽선 텍스트(흰색/노랑/빨강 + 어두운 테두리)
+        run {
+            val usePieceMask = (refThumb == null && knownBoard != null && knownBoard.size == 90)
+            val safeR2 = (0.38f * min(g.dx, g.dy)).let { it * it }
+            val fg = BooleanArray(total)
+            for (y in 0 until mh) {
+                val fy = ry0 + y * st
+                val ro = y * mw
+                for (x in 0 until mw) {
+                    val fx = rx0 + x * st
+                    if (usePieceMask) {
+                        val col = ((fx - g.x0) / g.dx).roundToInt()
+                        val row = ((fy - g.y0) / g.dy).roundToInt()
+                        if (row in 0..9 && col in 0..8 && knownBoard!![row * 9 + col] != 0) {
+                            val dx = fx - g.cx(col); val dy = fy - g.cy(row)
+                            if (dx * dx + dy * dy <= safeR2) continue
+                        }
+                    }
+                    val p = cur[ro + x]
+                    val r = red(p); val gg = grn(p); val bb = blu(p)
+                    val isStroke = min(r, min(gg, bb)) >= 202 ||
+                        (r >= 225 && gg >= 180 && bb <= 118) ||
+                        (r >= 210 && r - gg >= 85 && r - bb >= 85)
+                    if (!isStroke) continue
+                    var hasDarkNb = false
+                    val ny0 = max(0, y - 2); val ny1 = min(mh - 1, y + 2)
+                    val nx0 = max(0, x - 2); val nx1 = min(mw - 1, x + 2)
+                    for (ny in ny0..ny1) {
+                        val nro = ny * mw
+                        for (nx in nx0..nx1) {
+                            if (lum[nro + nx] < 88f) {
+                                hasDarkNb = true
+                                break
+                            }
+                        }
+                        if (hasDarkNb) break
+                    }
+                    if (hasDarkNb) fg[ro + x] = true
+                }
+            }
+            val band = tightBand(fg, mw, mh, 0.025f, 0.06f)
+            if (band != null) {
+                if (matchesPassGlyph(fg, mw, band[0], band[1], band[2], band[3], rx0, st, g, cellRoi)) return true
+            }
+        }
+
+        // 채널 4) 직전 깨끗한 중앙 ROI 썸네일 대비 변화(차분) 마스크
+        if (refThumb != null && refW == mw && refH == mh && refThumb.size == total) {
+            val diff = BooleanArray(total)
+            for (i in 0 until total) {
+                val p = cur[i]; val rp = refThumb[i]
+                val d = abs(red(p) - red(rp)) + abs(grn(p) - grn(rp)) + abs(blu(p) - blu(rp))
+                diff[i] = d > 72
+            }
+            val band = tightBand(diff, mw, mh, 0.03f, 0.08f)
+            if (band != null) {
+                val bx0 = band[0]; val by0 = band[1]; val bx1 = band[2]; val by1 = band[3]
+                val bw = bx1 - bx0 + 1; val bh = by1 - by0 + 1
+                var diffOn = 0
+                for (y in by0..by1) {
+                    val ro = y * mw
+                    for (x in bx0..bx1) if (diff[ro + x]) diffOn++
+                }
+                val isSolidPill = diffOn > 0.75f * bw * bh
+                val mx = if (isSolidPill) max(1, bw / 16) else 0
+                val my = if (isSolidPill) max(1, bh / 10) else 0
+                val ix0 = (bx0 + mx).coerceAtMost(bx1)
+                val ix1 = (bx1 - mx).coerceAtLeast(ix0)
+                val iy0 = (by0 + my).coerceAtMost(by1)
+                val iy1 = (by1 - my).coerceAtLeast(iy0)
+
+                val bright = BooleanArray(total)
+                val dark = BooleanArray(total)
+                for (y in iy0..iy1) {
+                    val ro = y * mw
+                    for (x in ix0..ix1) {
+                        val idx = ro + x
+                        if (!diff[idx]) continue
+                        if (lum[idx] > 150f) bright[idx] = true
+                        if (lum[idx] < 115f) dark[idx] = true
+                    }
+                }
+                if (matchesPassGlyph(bright, mw, ix0, iy0, ix1, iy1, rx0, st, g, cellRoi)) return true
+                if (matchesPassGlyph(dark, mw, ix0, iy0, ix1, iy1, rx0, st, g, cellRoi)) return true
+            }
+        }
+
+        return false
+    }
+
+    /**
+     * 하단 HUD 차례 막대(좌=초, 우=한 흰색 게이지 바)를 보조 신호로 읽어 활성 진영(CHO/HAN)을 반환.
+     * 해당 UI 레이아웃이 아니면 0.
+     */
+    fun detectHudActiveSide(f: Frame, g: Grid): Int {
+        val yStart = (g.cy(9) + 1.80f * g.dy).toInt()
+        val yEnd = (g.cy(9) + 2.40f * g.dy).toInt()
+        if (yStart < 0 || yEnd >= f.height || f.width < 120) return 0
+        val yStep = max(1, (g.dy * 0.03f).toInt())
+        val lx0 = (f.width * 0.05f).toInt()
+        val lx1 = (f.width * 0.45f).toInt()
+        val rx0 = (f.width * 0.55f).toInt()
+        val rx1 = (f.width * 0.95f).toInt()
+        val xStep = max(1, f.width / 120)
+
+        var y = yStart
+        while (y <= yEnd) {
+            var lw = 0; var ld = 0; var lt = 0
+            var x = lx0
+            while (x <= lx1) {
+                val p = f.pixel(x, y)
+                val r = red(p); val gg = grn(p); val bb = blu(p)
+                val mn = min(r, min(gg, bb)); val mx = max(r, max(gg, bb))
+                if (mn >= 175 && mx - mn <= 30) lw++
+                if (mx <= 95) ld++
+                lt++
+                x += xStep
+            }
+            var rw = 0; var rd = 0; var rt = 0
+            x = rx0
+            while (x <= rx1) {
+                val p = f.pixel(x, y)
+                val r = red(p); val gg = grn(p); val bb = blu(p)
+                val mn = min(r, min(gg, bb)); val mx = max(r, max(gg, bb))
+                if (mn >= 175 && mx - mn <= 30) rw++
+                if (mx <= 95) rd++
+                rt++
+                x += xStep
+            }
+            if (lt > 0 && rt > 0) {
+                val lf = lw.toFloat() / lt; val ldf = ld.toFloat() / lt
+                val rf = rw.toFloat() / rt; val rdf = rd.toFloat() / rt
+                if (lf >= 0.78f && rdf >= 0.78f) return CHO
+                if (rf >= 0.78f && ldf >= 0.78f) return HAN
+            }
+            y += yStep
+        }
+        return 0
+    }
 }

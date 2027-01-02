@@ -65,7 +65,7 @@ class MainActivity : ComponentActivity() {
         root.addView(TextView(this).apply {
             textSize = 18f
             setTypeface(typeface, Typeface.BOLD)
-            text = "장기 추천 v4.1"
+            text = "장기 추천 v4.2"
         })
 
         statusView = TextView(this).apply {

@@ -171,7 +171,8 @@ class RepetitionTracker {
         bottom: Int,
         mySide: Int
     ): StateSnapshot {
-        val isCapture = oppBoard[oppTo] != 0
+        val isPass = (oppFrom == oppTo)
+        val isCapture = !isPass && oppBoard[oppTo] != 0
         if (isCapture) {
             return StateSnapshot(
                 anchorFen = JanggiFen.toFen(predBoard, bottom, mySide),
@@ -180,14 +181,13 @@ class RepetitionTracker {
                 inferredTurn = mySide
             )
         }
-        val oppPiece = oppBoard[oppFrom]
-        val oppMoveKey = "${oppPiece}:${oppFrom}->${oppTo}"
+        val oppMoveKey = if (isPass) null else "${oppBoard[oppFrom]}:${oppFrom}->${oppTo}"
         val banned = computeBannedMovesInternal(
             board = predBoard,
             bottom = bottom,
             targetSide = mySide,
             extraMoveKey = oppMoveKey,
-            extraBoard = predBoard
+            extraBoard = if (isPass) null else predBoard
         )
         val expectedTurnBefore = if (uciMoves.size % 2 == 0) anchorTurn else -anchorTurn
         val canExtendHistory = anchorBoard != null &&

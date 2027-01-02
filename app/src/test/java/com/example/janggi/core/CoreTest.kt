@@ -887,6 +887,240 @@ class CoreTest {
         assertTrue("pvUci must not be empty", first.pvUci.isNotBlank())
         assertTrue("pvUci must start with first move uci '${first.uci}', got '${first.pvUci}'", first.pvUci.startsWith(first.uci))
     }
+
+    private fun rgbR(p: Int) = (p shr 16) and 255
+    private fun rgbG(p: Int) = (p shr 8) and 255
+    private fun rgbB(p: Int) = p and 255
+
+    private fun downsampleBilinear(src: Frame, nw: Int, nh: Int): ArrayFrame {
+        val sw = src.width
+        val sh = src.height
+        val out = IntArray(nw * nh)
+        for (y in 0 until nh) {
+            val fy = (y + 0.5f) * sh / nh - 0.5f
+            val y0 = fy.toInt().coerceIn(0, sh - 1)
+            val y1 = (y0 + 1).coerceAtMost(sh - 1)
+            val wy = (fy - y0).coerceIn(0f, 1f)
+            for (x in 0 until nw) {
+                val fx = (x + 0.5f) * sw / nw - 0.5f
+                val x0 = fx.toInt().coerceIn(0, sw - 1)
+                val x1 = (x0 + 1).coerceAtMost(sw - 1)
+                val wx = (fx - x0).coerceIn(0f, 1f)
+                val p00 = src.pixel(x0, y0)
+                val p10 = src.pixel(x1, y0)
+                val p01 = src.pixel(x0, y1)
+                val p11 = src.pixel(x1, y1)
+                val r = ((rgbR(p00) * (1 - wx) + rgbR(p10) * wx) * (1 - wy) +
+                    (rgbR(p01) * (1 - wx) + rgbR(p11) * wx) * wy).toInt().coerceIn(0, 255)
+                val gg = ((rgbG(p00) * (1 - wx) + rgbG(p10) * wx) * (1 - wy) +
+                    (rgbG(p01) * (1 - wx) + rgbG(p11) * wx) * wy).toInt().coerceIn(0, 255)
+                val bb = ((rgbB(p00) * (1 - wx) + rgbB(p10) * wx) * (1 - wy) +
+                    (rgbB(p01) * (1 - wx) + rgbB(p11) * wx) * wy).toInt().coerceIn(0, 255)
+                out[y * nw + x] = (255 shl 24) or (r shl 16) or (gg shl 8) or bb
+            }
+        }
+        return ArrayFrame(nw, nh, out)
+    }
+
+    private fun compositeRealPassBanner(base: Frame, g: Grid, banner: Frame, anchorRow: Float, alpha: Float = 1.0f): ArrayFrame {
+        val w = base.width
+        val h = base.height
+        val px = IntArray(w * h) { base.pixel(it % w, it / w) }
+        val left = (g.cx(4) - 246f).toInt()
+        val top = (g.y0 + anchorRow * g.dy - 238f).toInt()
+        for (by in 0 until banner.height) {
+            val dy = top + by
+            if (dy !in 0 until h) continue
+            for (bx in 0 until banner.width) {
+                val dx = left + bx
+                if (dx !in 0 until w) continue
+                val bp = banner.pixel(bx, by)
+                if (alpha >= 0.999f) {
+                    px[dy * w + dx] = bp
+                } else {
+                    val sp = px[dy * w + dx]
+                    val r = (rgbR(sp) * (1f - alpha) + rgbR(bp) * alpha).toInt().coerceIn(0, 255)
+                    val gg = (rgbG(sp) * (1f - alpha) + rgbG(bp) * alpha).toInt().coerceIn(0, 255)
+                    val bb = (rgbB(sp) * (1f - alpha) + rgbB(bp) * alpha).toInt().coerceIn(0, 255)
+                    px[dy * w + dx] = (255 shl 24) or (r shl 16) or (gg shl 8) or bb
+                }
+            }
+        }
+        return ArrayFrame(w, h, px)
+    }
+
+    @Test fun realGamePassBannerDetectedAcrossTopCenterBottomPalacesAnd720p() {
+        val big = frame("start_big.jpg")
+        val banner = frame("pass_banner.jpg")
+        val bg = Vision.detectGrid(big).first!!
+        val bigRef = Vision.captureCenterRoiThumb(big, bg)!!
+        val initBoard = Layouts.initial("EHEH", "EHEH", HAN)
+
+        // (1) 하단 궁성(실제 캡처 위치: 배너 (246,238) == (8,4) 漢 궁), (2) 상단 궁성, (3) 중앙 초한지대
+        val placements = listOf(
+            "bottom_palace" to 8.0f,
+            "top_palace" to 2.0f,
+            "river_center" to 5.0f
+        )
+        for ((label, anchorRow) in placements) {
+            val comp = compositeRealPassBanner(big, bg, banner, anchorRow, alpha = 1.0f)
+            assertTrue(
+                "QHD+ without refThumb must detect real pass banner at $label",
+                Vision.detectCenterPassText(comp, bg, initBoard)
+            )
+            assertTrue(
+                "QHD+ with refThumb must detect real pass banner at $label",
+                Vision.detectCenterPassText(comp, bg, initBoard, bigRef.first, bigRef.second, bigRef.third)
+            )
+
+            // CaptureService 720p 캡처 축소 해상도 검증 (720x1390)
+            val c720 = downsampleBilinear(comp, 720, 1390)
+            val sx = 720f / big.width
+            val sy = 1390f / big.height
+            val g720 = Grid(bg.x0 * sx, bg.y0 * sy, bg.dx * sx, bg.dy * sy)
+            val big720 = downsampleBilinear(big, 720, 1390)
+            val ref720 = Vision.captureCenterRoiThumb(big720, g720)!!
+            assertTrue(
+                "720p without refThumb must detect real pass banner at $label",
+                Vision.detectCenterPassText(c720, g720, initBoard)
+            )
+            assertTrue(
+                "720p with refThumb must detect real pass banner at $label",
+                Vision.detectCenterPassText(c720, g720, initBoard, ref720.first, ref720.second, ref720.third)
+            )
+
+            // 75% 페이드 구간 검증
+            val faded = compositeRealPassBanner(big, bg, banner, anchorRow, alpha = 0.75f)
+            assertTrue(
+                "75% faded banner must still be detected at $label",
+                Vision.detectCenterPassText(faded, bg, initBoard, bigRef.first, bigRef.second, bigRef.third)
+            )
+        }
+    }
+
+    private fun paintGlowHaloBlend(src: Frame, g: Grid, targets: List<Pair<Int, Int>>): ArrayFrame {
+        val w = src.width
+        val h = src.height
+        val px = IntArray(w * h) { src.pixel(it % w, it / w) }
+        val cell = minOf(g.dx, g.dy)
+        for ((r, c) in targets) {
+            val cx = g.cx(c); val cy = g.cy(r)
+            val x0 = (cx - 0.55f * cell).toInt().coerceAtLeast(0)
+            val x1 = (cx + 0.55f * cell).toInt().coerceAtMost(w - 1)
+            val y0 = (cy - 0.55f * cell).toInt().coerceAtLeast(0)
+            val y1 = (cy + 0.55f * cell).toInt().coerceAtMost(h - 1)
+            for (y in y0..y1) {
+                for (x in x0..x1) {
+                    val d = kotlin.math.hypot((x - cx).toDouble(), (y - cy).toDouble()).toFloat()
+                    if (d in (0.28f * cell)..(0.52f * cell)) {
+                        val sp = px[y * w + x]
+                        val nr = (rgbR(sp) * 0.3f + 255f * 0.7f).toInt().coerceIn(0, 255)
+                        val ng = (rgbG(sp) * 0.3f + 235f * 0.7f).toInt().coerceIn(0, 255)
+                        val nb = (rgbB(sp) * 0.3f + 112f * 0.7f).toInt().coerceIn(0, 255)
+                        px[y * w + x] = (255 shl 24) or (nr shl 16) or (ng shl 8) or nb
+                    }
+                }
+            }
+        }
+        return ArrayFrame(w, h, px)
+    }
+
+    @Test fun recognizePinkCrystalGemFullBoardAtQhd720pAndWithGlow() {
+        val pinkHan = frame("skin_pink_crystal_han.jpg") // 1024x425 (rows 0..3 HAN)
+        val goldCho = frame("skin_gold_cho.jpg")         // 1024x508 (rows 5..9 CHO)
+        val w = pinkHan.width
+        val padTop = 180; val gapH = 95; val padBot = 240
+        val h = padTop + pinkHan.height + gapH + goldCho.height + padBot
+        val px = IntArray(w * h) { 0xFF202020.toInt() }
+        for (y in 0 until pinkHan.height) {
+            for (x in 0 until w) px[(padTop + y) * w + x] = pinkHan.pixel(x, y)
+        }
+        // 강가 빈 1행(4행) 나무색 배경 + 가로 격자선
+        val gapStart = padTop + pinkHan.height
+        val lineColor = 0xFF2B2214.toInt()
+        for (dy in 0 until gapH) {
+            val isHLine = (dy == 39 || dy == 40)
+            for (x in 0 until w) {
+                px[(gapStart + dy) * w + x] = if (isHLine && x in 53..(w - 54)) lineColor else pinkHan.pixel(x, pinkHan.height - 6)
+            }
+        }
+        val botStart = gapStart + gapH
+        for (y in 0 until goldCho.height) {
+            for (x in 0 until w) px[(botStart + y) * w + x] = goldCho.pixel(x, y)
+        }
+        val fullBoard = ArrayFrame(w, h, px)
+
+        val expectedHan = listOf(
+            Triple(0, 0, -PR), Triple(0, 1, -PE), Triple(0, 2, -PH), Triple(0, 3, -PA),
+            Triple(0, 5, -PA), Triple(0, 6, -PE), Triple(0, 7, -PH), Triple(0, 8, -PR),
+            Triple(1, 4, -PK),
+            Triple(2, 1, -PC), Triple(2, 7, -PC),
+            Triple(3, 0, -PP), Triple(3, 2, -PP), Triple(3, 4, -PP), Triple(3, 6, -PP), Triple(3, 8, -PP)
+        )
+
+        // 1) 원본 1024px 전체 장기판 인식 검증
+        val (g1024, err1024) = Vision.detectGrid(fullBoard)
+        assertNotNull("Pink crystal 1024px detectGrid failed: $err1024", g1024)
+        assertTrue("Pink crystal 1024px boardPresent must be true", Vision.boardPresent(fullBoard, g1024!!))
+        val (rec1024, rf1024) = Vision.recognize(fullBoard, GridInfo(w, h, g1024, Vision.RF))
+        assertNotNull("Pink crystal 1024px recognize failed: ${rec1024.err}", rec1024.board)
+        assertEquals(CHO, rec1024.bottom)
+        for ((r, c, exp) in expectedHan) {
+            assertEquals("1024px ($r,$c) piece mismatch", exp, rec1024.board!![r * 9 + c])
+            assertEquals("1024px ($r,$c) skin must be SKIN_GEM", SKIN_GEM, Vision.classifySkinAndSide(fullBoard, g1024, r, c).first)
+        }
+        println("Pink crystal 1024px full board recognized 16/16 HAN pieces! rf=$rf1024 dist=${rec1024.totalDist}")
+
+        // 2) CaptureService 720p 축소 해상도 전체 장기판 인식 검증
+        val h720 = (h * 720f / w).toInt()
+        val f720 = downsampleBilinear(fullBoard, 720, h720)
+        val (g720, err720) = Vision.detectGrid(f720)
+        assertNotNull("Pink crystal 720p detectGrid failed: $err720", g720)
+        assertTrue("Pink crystal 720p boardPresent must be true", Vision.boardPresent(f720, g720!!))
+        val (rec720, rf720) = Vision.recognize(f720, GridInfo(720, h720, g720, Vision.RF))
+        assertNotNull("Pink crystal 720p recognize failed: ${rec720.err}", rec720.board)
+        assertEquals(CHO, rec720.bottom)
+        for ((r, c, exp) in expectedHan) {
+            assertEquals("720p ($r,$c) piece mismatch", exp, rec720.board!![r * 9 + c])
+            assertEquals("720p ($r,$c) skin must be SKIN_GEM", SKIN_GEM, Vision.classifySkinAndSide(f720, g720, r, c).first)
+        }
+        println("Pink crystal 720p full board recognized 16/16 HAN pieces! rf=$rf720 dist=${rec720.totalDist}")
+
+        // 3) 720p 보드에서 (1,4) 漢 궁 + (3,6) 兵 에 노란 광원 할로가 있어도 SKIN_GEM/HAN 유지 및 광원 감지 확인
+        val glow720 = paintGlowHaloBlend(f720, g720, listOf(1 to 4, 3 to 6))
+        for (pos in listOf(1 to 4, 3 to 6)) {
+            val (skin, side) = Vision.classifySkinAndSide(glow720, g720, pos.first, pos.second)
+            assertEquals("Glow 720p $pos skin must remain SKIN_GEM", SKIN_GEM, skin)
+            assertEquals("Glow 720p $pos side must remain HAN", HAN, side)
+        }
+        val (recGlow, _) = Vision.recognize(glow720, GridInfo(720, h720, g720, Vision.RF))
+        assertNotNull("Pink crystal 720p with glow recognize failed: ${recGlow.err}", recGlow.board)
+        for ((r, c, exp) in expectedHan) {
+            assertEquals("Glow 720p ($r,$c) piece mismatch", exp, recGlow.board!![r * 9 + c])
+        }
+        assertEquals("Glow on (1,4)/(3,6) must report HAN as last mover", HAN, Vision.detectLastMoverByGlow(glow720, g720, recGlow.board!!))
+
+        // 4) 시안/아쿠아 크리스탈 초(CHO) 패치 분류 검증
+        val cyanColor = 0xFF23B9C8.toInt() // RGB(35, 185, 200)
+        assertTrue(Px.isCyan(cyanColor))
+        assertTrue(Px.isPieceBody(cyanColor))
+        val pw = 160; val ph = 160
+        val ppx = IntArray(pw * ph) { 0xFFD1B667.toInt() }
+        val cx = 80f; val cy = 80f; val rad = 42f
+        for (y in 0 until ph) {
+            for (x in 0 until pw) {
+                val dx = kotlin.math.abs(x - cx); val dy = kotlin.math.abs(y - cy)
+                if (dx <= rad && dy <= rad && dx + dy <= rad * 1.41f) {
+                    ppx[y * pw + x] = if (dx <= 14f && dy <= 14f) 0xFFFFFFFF.toInt() else cyanColor
+                }
+            }
+        }
+        val cyanFrame = ArrayFrame(pw, ph, ppx)
+        val cyanGrid = Grid(cx, cy, 100f, 100f)
+        val (cSkin, cSide) = Vision.classifySkinAndSide(cyanFrame, cyanGrid, 0, 0)
+        assertEquals("Cyan crystal octagon must classify as SKIN_GEM", SKIN_GEM, cSkin)
+        assertEquals("Cyan crystal octagon must classify as CHO", CHO, cSide)
+    }
 }
 
 

@@ -15,16 +15,18 @@ interface ClosableFrame : Frame {
 class FrameKeeper(private val acquire: () -> ClosableFrame?) {
     private var held: ClosableFrame? = null
     val hasFrame get() = held != null
+    var seq: Long = 0L
+        private set
 
     fun latest(): Frame? {
         val n = acquire()
-        if (n != null) { held?.close(); held = n }
+        if (n != null) { held?.close(); held = n; seq++ }
         return held
     }
 
     fun drain() { latest() }
 
-    fun close() { held?.close(); held = null }
+    fun close() { held?.close(); held = null; seq = 0L }
 }
 
 /**
@@ -57,6 +59,7 @@ class FrameAnalyzer(
     private var lockedTurn: Int = 0
 
     private var opponentPassLatchedBoard: IntArray? = null
+    private var passSeenWhileUnstable = false
     private var cleanCenterThumb: IntArray? = null
     private var cleanCenterW: Int = 0
     private var cleanCenterH: Int = 0
@@ -81,6 +84,7 @@ class FrameAnalyzer(
         stable = null; stableTurn = 0; stableBottom = 0
         lockedTurnBoard = null; lockedTurn = 0
         opponentPassLatchedBoard = null
+        passSeenWhileUnstable = false
         cleanCenterThumb = null; cleanCenterW = 0; cleanCenterH = 0
         lastOpponentHudSide = 0
     }
@@ -105,19 +109,47 @@ class FrameAnalyzer(
 
         val (rec, rf) = Vision.recognize(frame, gi)
         val board = rec.board
-        if (board == null) {
-            // 상대 차례 도중 중앙에 '한수쉼' 알림이 기물을 가려 일시 인식 실패해도 즉시 한수쉼 래치를 건다.
-            if (stable != null && stableBottom != 0 && stableTurn == -stableBottom && opponentPassLatchedBoard == null) {
-                if (Vision.detectCenterPassText(frame, gi.grid, stable, cleanCenterThumb, cleanCenterW, cleanCenterH)) {
-                    opponentPassLatchedBoard = stable!!.copyOf()
-                    fails = 0
-                    candidate = null; candidateTurn = 0; candidateCount = 0
-                    return Result.Transient
+
+        // '한수쉼' 배너가 궁성 기물을 가려 board==null 또는 손상된 국면을 내기 전에 먼저 감지해 즉시 내 차례로 전환한다.
+        val shouldScanPass = (board == null) ||
+            (stable != null && stableBottom != 0 && stableTurn == -stableBottom) ||
+            (opponentPassLatchedBoard != null)
+        val earlyPassSeen = shouldScanPass &&
+            Vision.detectCenterPassText(frame, gi.grid, stable ?: board, cleanCenterThumb, cleanCenterW, cleanCenterH)
+        if (earlyPassSeen) {
+            fails = 0
+            val stBoard = stable
+            if (stBoard != null && stableBottom != 0) {
+                if (stableTurn == -stableBottom && !MoveGen.isInCheck(Position(stBoard, stableBottom), -stableBottom)) {
+                    val latched = stBoard.copyOf()
+                    opponentPassLatchedBoard = latched
+                    stableTurn = stableBottom
+                    candidate = stBoard
+                    candidateTurn = stableBottom
+                    candidateCount = 2
+                    lastOpponentHudSide = 0
+                    return Result.Stable(latched, stableBottom, stableBottom)
                 }
+                if (opponentPassLatchedBoard != null && stableTurn == stableBottom) {
+                    candidate = stBoard
+                    candidateTurn = stableBottom
+                    candidateCount = 2
+                    return Result.Unchanged
+                }
+                return Result.Transient
             }
+            if (board == null) {
+                passSeenWhileUnstable = true
+                candidate = null; candidateTurn = 0; candidateCount = 0
+                return Result.Transient
+            }
+        }
+
+        if (board == null) {
             candidate = null; candidateTurn = 0; candidateCount = 0
             fails++
-            if (fails >= 4) { resetState(); info = null; return Result.NotBoard }
+            val maxFails = if (opponentPassLatchedBoard != null || passSeenWhileUnstable) 8 else 4
+            if (fails >= maxFails) { resetState(); info = null; return Result.NotBoard }
             return Result.Transient
         }
         fails = 0
@@ -127,21 +159,32 @@ class FrameAnalyzer(
             onGridChanged(ni)
         }
 
+        if (passSeenWhileUnstable) {
+            passSeenWhileUnstable = false
+            if (Vision.detectLastMoverByGlow(frame, gi.grid, board) == rec.bottom) {
+                opponentPassLatchedBoard = board.copyOf()
+            }
+        }
+
         if (opponentPassLatchedBoard != null && !opponentPassLatchedBoard!!.contentEquals(board)) {
             opponentPassLatchedBoard = null
         }
 
         val hudSide = Vision.detectHudActiveSide(frame, gi.grid)
         if (stable != null && stable!!.contentEquals(board) && stableTurn == -rec.bottom && opponentPassLatchedBoard == null) {
-            val passTextSeen = Vision.detectCenterPassText(frame, gi.grid, board, cleanCenterThumb, cleanCenterW, cleanCenterH)
-            val hudFlippedToMe = (lastOpponentHudSide == -rec.bottom && hudSide == rec.bottom)
-            if (passTextSeen || hudFlippedToMe) {
+            if (lastOpponentHudSide == -rec.bottom && hudSide == rec.bottom &&
+                !MoveGen.isInCheck(Position(board, rec.bottom), -rec.bottom)
+            ) {
                 opponentPassLatchedBoard = board.copyOf()
+                stableTurn = rec.bottom
+                candidate = board
+                candidateTurn = rec.bottom
+                candidateCount = 2
+                lastOpponentHudSide = 0
+                return Result.Stable(board, rec.bottom, rec.bottom)
             }
         } else if (stable == null && opponentPassLatchedBoard == null) {
-            if (Vision.detectLastMoverByGlow(frame, gi.grid, board) == rec.bottom &&
-                Vision.detectCenterPassText(frame, gi.grid, board)
-            ) {
+            if (earlyPassSeen && Vision.detectLastMoverByGlow(frame, gi.grid, board) == rec.bottom) {
                 opponentPassLatchedBoard = board.copyOf()
             }
         }
@@ -160,6 +203,13 @@ class FrameAnalyzer(
             }
         }
 
+        if (stable != null && stable!!.contentEquals(board) && stableTurn == turn) {
+            candidate = board
+            candidateTurn = turn
+            candidateCount = 2
+            return Result.Unchanged
+        }
+
         if (candidate != null && candidate!!.contentEquals(board) && candidateTurn == turn) {
             candidateCount++
         } else {
@@ -170,9 +220,6 @@ class FrameAnalyzer(
         if (candidateCount < 2) {
             val changed = stable != null && (!stable!!.contentEquals(board) || stableTurn != turn)
             return Result.Pending(changed)
-        }
-        if (stable != null && stable!!.contentEquals(board) && stableTurn == turn) {
-            return Result.Unchanged
         }
         stable = board
         stableTurn = turn

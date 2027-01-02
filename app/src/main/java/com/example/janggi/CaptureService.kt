@@ -251,6 +251,7 @@ class CaptureService : Service() {
     @Volatile private var lastPredictedOppUci: String = ""
     @Volatile private var lastKnownBottom: Int = 0
     @Volatile private var lastKnownTurn: Int = 0
+    private var lastSettledFrameSeq: Long = -1L
 
     private fun storePonderEntry(entry: PonderEntry) {
         synchronized(ponderLock) {
@@ -303,6 +304,7 @@ class CaptureService : Service() {
                 updateNotification()
                 work?.post {
                     tickAt = Long.MAX_VALUE
+                    lastSettledFrameSeq = -1L
                     analyzer.resetAll()
                     synchronized(frameLock) { setSurfaceActiveLocked(screenInteractive) }
                     if (screenInteractive) schedule(150)
@@ -349,6 +351,7 @@ class CaptureService : Service() {
         work?.removeCallbacks(tick)
         work?.post {
             tickAt = Long.MAX_VALUE
+            lastSettledFrameSeq = -1L
             analyzer.resetState()
             synchronized(frameLock) { setSurfaceActiveLocked(false) }
         }
@@ -358,6 +361,7 @@ class CaptureService : Service() {
     private fun resumeCaptureSurfaceAndSchedule(delayMs: Long) {
         work?.post {
             tickAt = Long.MAX_VALUE
+            lastSettledFrameSeq = -1L
             analyzer.resetState()
             synchronized(frameLock) { setSurfaceActiveLocked(true) }
             schedule(delayMs)
@@ -436,6 +440,7 @@ class CaptureService : Service() {
 
         tickAt = Long.MAX_VALUE
         lastBoardMs = 0L
+        lastSettledFrameSeq = -1L
         clearPonderState()
         analyzer.resetState()
         repetitionTracker.reset()
@@ -523,7 +528,7 @@ class CaptureService : Service() {
         r.setOnImageAvailableListener({
             if (isActiveForCapture()) {
                 val oppTurn = lastKnownTurn != 0 && lastKnownBottom != 0 && lastKnownTurn != lastKnownBottom
-                schedule(if (oppTurn) 220L else 340L)
+                schedule(if (oppTurn) 150L else 340L)
             } else {
                 // 비활성 상태에서는 surface 가 분리돼야 하지만, 경계 시점 프레임이 도착했다면 즉시 반환
                 val img = runCatching { r.acquireLatestImage() }.getOrNull()
@@ -741,8 +746,16 @@ class CaptureService : Service() {
 
     private fun process() {
         if (!isActiveForCapture() || !EngineRuntime.initialized) return
+        var frameSeq = -1L
+        var skippedUnchanged = false
         val result: FrameAnalyzer.Result? = synchronized(frameLock) {
             val frame = keeper.latest() ?: return@synchronized null
+            val seq = keeper.seq
+            frameSeq = seq
+            if (seq > 0L && seq == lastSettledFrameSeq) {
+                skippedUnchanged = true
+                return@synchronized null
+            }
             try {
                 analyzer.analyze(frame)
             } catch (_: Throwable) {
@@ -750,14 +763,20 @@ class CaptureService : Service() {
             }
         }
         if (!isActiveForCapture()) return
+        val oppTurnNow = lastKnownTurn != 0 && lastKnownBottom != 0 && lastKnownTurn != lastKnownBottom
+        if (skippedUnchanged) {
+            if (oppTurnNow) schedule(500L)
+            return
+        }
         if (result == null) {
             schedule(500)
             return
         }
         when (result) {
-            is FrameAnalyzer.Result.NotBoard -> { notBoard(); schedule(1200) }
-            is FrameAnalyzer.Result.Transient -> { lastBoardMs = System.currentTimeMillis(); schedule(400) }
+            is FrameAnalyzer.Result.NotBoard -> { lastSettledFrameSeq = -1L; notBoard(); schedule(1200) }
+            is FrameAnalyzer.Result.Transient -> { lastSettledFrameSeq = -1L; lastBoardMs = System.currentTimeMillis(); schedule(400) }
             is FrameAnalyzer.Result.Pending -> {
+                lastSettledFrameSeq = -1L
                 lastBoardMs = System.currentTimeMillis()
                 if (result.boardChanged) {
                     analyzer.clearTurnLock()
@@ -771,8 +790,13 @@ class CaptureService : Service() {
                 }
                 schedule(240)
             }
-            is FrameAnalyzer.Result.Unchanged -> { lastBoardMs = System.currentTimeMillis() }
+            is FrameAnalyzer.Result.Unchanged -> {
+                lastSettledFrameSeq = frameSeq
+                lastBoardMs = System.currentTimeMillis()
+                if (oppTurnNow) schedule(500L)
+            }
             is FrameAnalyzer.Result.Stable -> {
+                lastSettledFrameSeq = frameSeq
                 lastBoardMs = System.currentTimeMillis()
                 GameWatchService.onBoardConfirmedInCapture()
                 val board = result.board
@@ -782,10 +806,11 @@ class CaptureService : Service() {
                 val snap = repetitionTracker.observe(board, mine, mine, result.turn)
                 val pos = Position(board, mine)
                 if (result.turn != mine) {
-                    // 상대 차례: 오버레이는 숨긴 채 상대 최선 2수 + 예상 응수 초심층 Pondering 실행
+                    // 상대 차례: 오버레이는 숨긴 채 상대 최선 2수 + 한수쉼 예상 응수 초심층 Pondering 실행
                     analyzer.clearTurnLock()
                     clearOverlay()
                     startOpponentPonder(board.copyOf(), mine)
+                    schedule(500L)
                     return
                 }
                 lastPonderSourceBoard = null
@@ -798,7 +823,7 @@ class CaptureService : Service() {
     }
 
     /**
-     * 상대가 고민하는 동안 상위 예상 착수 2가지에 대해 내 초심층 필승 응수를 선행 계산해
+     * 상대가 고민하는 동안 상위 예상 착수 2가지(및 '한수쉼')에 대해 내 초심층 필승 응수를 선행 계산해
      * ponderCache 및 256MB 해시 테이블(TT)에 적재한다.
      */
     private fun startOpponentPonder(oppBoard: IntArray, mySide: Int) {
@@ -810,7 +835,7 @@ class CaptureService : Service() {
         val watchdog = Runnable {
             if (gen == searchGen) FairyStockfish.stop()
         }
-        main.postDelayed(watchdog, 14_800L)
+        main.postDelayed(watchdog, 18_500L)
 
         EngineRuntime.submitSearch {
             fun isCurrent(): Boolean = gen == searchGen && isActiveForCapture()
@@ -840,13 +865,17 @@ class CaptureService : Service() {
                         oppCands.add(hp)
                     }
                 }
-                if (oppCands.isEmpty()) return@submitSearch
+                val oppKingIdx = oppBoard.indexOfFirst { it == PK * oppSide }
+                val canOppPass = oppKingIdx >= 0 && !MoveGen.isInCheck(Position(oppBoard, mySide), oppSide)
+                if (oppCands.isEmpty() && !canOppPass) return@submitSearch
 
                 fun ponderReplyFor(oppFrom: Int, oppTo: Int, budgetRank1Ms: Long, budgetRank2Ms: Long) {
                     if (!isCurrent()) return
                     val predBoard = oppBoard.copyOf()
-                    predBoard[oppTo] = predBoard[oppFrom]
-                    predBoard[oppFrom] = 0
+                    if (oppFrom != oppTo) {
+                        predBoard[oppTo] = predBoard[oppFrom]
+                        predBoard[oppFrom] = 0
+                    }
                     if (MoveGen.isInCheck(Position(predBoard, mySide), oppSide)) return
                     val legalMy = MoveGen.legalMoves(Position(predBoard, mySide), mySide)
                     if (legalMy.isEmpty()) return
@@ -921,11 +950,22 @@ class CaptureService : Service() {
                     )
                 }
 
+                if ((oppTop.firstOrNull()?.isPass == true || oppCands.isEmpty()) && canOppPass) {
+                    ponderReplyFor(oppKingIdx, oppKingIdx, 5_800L, 2_000L)
+                    if (isCurrent() && oppCands.isNotEmpty()) {
+                        ponderReplyFor(oppCands[0].first, oppCands[0].second, 3_400L, 1_200L)
+                    }
+                    return@submitSearch
+                }
                 // Step P2: 1순위 예상 착수에 5.8s + 2.0s 초심층 선행 수읽기
                 ponderReplyFor(oppCands[0].first, oppCands[0].second, 5_800L, 2_000L)
                 // Step P3: 2순위 예상 착수에 3.4s + 1.2s 선행 수읽기
                 if (isCurrent() && oppCands.size >= 2) {
                     ponderReplyFor(oppCands[1].first, oppCands[1].second, 3_400L, 1_200L)
+                }
+                // Step P4: 상대 '한수쉼' 대비 선행 수읽기(3.0s + 1.0s)
+                if (isCurrent() && canOppPass) {
+                    ponderReplyFor(oppKingIdx, oppKingIdx, 3_000L, 1_000L)
                 }
             } catch (_: Throwable) {
                 // 선행 탐색 실패는 무시(본 차례 탐색이 정상 수행)
@@ -958,7 +998,7 @@ class CaptureService : Service() {
         val watchdog = Runnable {
             if (gen == searchGen) FairyStockfish.stop()
         }
-        main.postDelayed(watchdog, 9_200L)
+        main.postDelayed(watchdog, 8_600L)
 
         EngineRuntime.submitSearch {
             fun isCurrent(): Boolean = gen == searchGen && isActiveForCapture()
@@ -1023,7 +1063,7 @@ class CaptureService : Service() {
                         tag = "예상적중"
                     }
                     else -> {
-                        budgetMs = 6_200L
+                        budgetMs = 5_400L
                         tag = "필승"
                     }
                 }

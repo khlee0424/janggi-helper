@@ -547,6 +547,69 @@ class FlowTest {
         return ArrayFrame(w, h, px)
     }
 
+    private fun withGlowOnFrame(src: Frame, g: Grid, r: Int, c: Int): ArrayFrame {
+        val sw = src.width
+        val sh = src.height
+        val cell = minOf(g.dx, g.dy)
+        val cx = g.cx(c); val cy = g.cy(r)
+        val px = IntArray(sw * sh) { src.pixel(it % sw, it / sw) }
+        val rIn2 = (0.36f * cell) * (0.36f * cell)
+        val rOut2 = (0.52f * cell) * (0.52f * cell)
+        val x0 = (cx - 0.55f * cell).toInt().coerceAtLeast(0)
+        val x1 = (cx + 0.55f * cell).toInt().coerceAtMost(sw - 1)
+        val y0 = (cy - 0.55f * cell).toInt().coerceAtLeast(0)
+        val y1 = (cy + 0.55f * cell).toInt().coerceAtMost(sh - 1)
+        for (y in y0..y1) {
+            for (x in x0..x1) {
+                val d2 = (x - cx) * (x - cx) + (y - cy) * (y - cy)
+                if (d2 in rIn2..rOut2) {
+                    px[y * sw + x] = 0xFFFBF0B4.toInt()
+                }
+            }
+        }
+        return ArrayFrame(sw, sh, px)
+    }
+
+    private fun compositeBannerAtKing(src: Frame, g: Grid, banner: Frame, anchorRow: Float = 8.0f): ArrayFrame {
+        val sw = src.width
+        val sh = src.height
+        val px = IntArray(sw * sh) { src.pixel(it % sw, it / sw) }
+        val left = (g.cx(4) - 246f).toInt()
+        val top = (g.y0 + anchorRow * g.dy - 238f).toInt()
+        for (by in 0 until banner.height) {
+            val dy = top + by
+            if (dy !in 0 until sh) continue
+            for (bx in 0 until banner.width) {
+                val dx = left + bx
+                if (dx !in 0 until sw) continue
+                px[dy * sw + dx] = banner.pixel(bx, by)
+            }
+        }
+        return ArrayFrame(sw, sh, px)
+    }
+
+    private fun movePiecePatch(src: Frame, g: Grid, fromR: Int, fromC: Int, toR: Int, toC: Int): ArrayFrame {
+        val sw = src.width
+        val sh = src.height
+        val px = IntArray(sw * sh) { src.pixel(it % sw, it / sw) }
+        val rad = (minOf(g.dx, g.dy) * 0.42f).toInt()
+        val fcx = g.cx(fromC).toInt(); val fcy = g.cy(fromR).toInt()
+        val tcx = g.cx(toC).toInt(); val tcy = g.cy(toR).toInt()
+        val wood = src.pixel((g.cx(4) + 0.45f * g.dx).toInt(), (g.cy(4) + 0.45f * g.dy).toInt())
+        for (dy in -rad..rad) {
+            for (dx in -rad..rad) {
+                if (dx * dx + dy * dy > rad * rad) continue
+                val sx = (fcx + dx).coerceIn(0, sw - 1)
+                val sy = (fcy + dy).coerceIn(0, sh - 1)
+                val tx = (tcx + dx).coerceIn(0, sw - 1)
+                val ty = (tcy + dy).coerceIn(0, sh - 1)
+                px[ty * sw + tx] = src.pixel(sx, sy)
+                px[sy * sw + sx] = wood
+            }
+        }
+        return ArrayFrame(sw, sh, px)
+    }
+
     @Test fun opponentPassBannerWithGlowStillOnMyPieceFlipsToMyTurn() {
         val a = FrameAnalyzer()
         val g = Vision.detectGrid(board).first!!
@@ -556,15 +619,72 @@ class FlowTest {
         assertEquals(HAN, rOpp.bottom)
         assertEquals(CHO, rOpp.turn)
 
-        // 2) 상대(CHO)가 한수쉼 -> 광원은 여전히 내 기물(6,4)에 있지만 중앙에 '한수쉼' 글씨 노출
+        // 2) 상대(CHO)가 한수쉼 -> 광원은 여전히 내 기물(6,4)에 있지만 '한수쉼' 프레임 1장에서 즉시 HAN 차례 Stable 반환!
         val passFrame = withDarkPassPill(myGlowBoard, g, "한수쉼")
-        val mid = a.analyze(passFrame)
-        assertTrue("Pass frame should trigger Pending or Transient, got $mid",
-            mid is FrameAnalyzer.Result.Pending || mid is FrameAnalyzer.Result.Transient)
+        val firstPass = a.analyze(passFrame)
+        assertTrue("Pass frame 1 must immediately emit Stable, got $firstPass", firstPass is FrameAnalyzer.Result.Stable)
+        assertEquals("Immediate pass flip must set turn=HAN", HAN, (firstPass as FrameAnalyzer.Result.Stable).turn)
+        assertTrue("Subsequent pass frame must emit Unchanged", a.analyze(passFrame) is FrameAnalyzer.Result.Unchanged)
 
-        // 3) '한수쉼' 알림이 사라진 뒤에도 광원은 여전히 내 기물(6,4)이지만 내 차례(HAN)로 확정!
-        val rMyTurn = settle(a, myGlowBoard) as FrameAnalyzer.Result.Stable
-        assertEquals("After opponent 한수쉼, turn MUST flip to HAN even with glow on HAN piece", HAN, rMyTurn.turn)
+        // 3) '한수쉼' 알림이 사라진 뒤에도 광원은 여전히 내 기물(6,4)이지만 내 차례(HAN)를 유지(Unchanged)!
+        repeat(4) {
+            val after = a.analyze(myGlowBoard)
+            assertTrue("After banner fades, must remain Unchanged (HAN), got $after", after is FrameAnalyzer.Result.Unchanged)
+            assertEquals(HAN, a.stableTurn)
+        }
+    }
+
+    @Test fun realPassBannerOccludingPalaceKingForManyFramesTriggersImmediateSearchAndNeverResets() {
+        val big = load("start_big.jpg")
+        val banner = load("pass_banner.jpg")
+        val g = Vision.detectGrid(big).first!!
+        val myGlowBig = withGlowOnFrame(big, g, 6, 4)
+
+        // 실제 게임처럼 (8,4) 漢 궁을 '한수쉼' 배너로 가리면 recognize 가 board==null 을 반환하는지 확인
+        val occluded = compositeBannerAtKing(myGlowBig, g, banner, anchorRow = 8.0f)
+        val occRec = Vision.recognize(occluded, GridInfo(big.width, big.height, g, Vision.RF)).first
+        assertNull("Expected occluded palace king frame to fail Vision.recognize (board==null)", occRec.board)
+
+        val a = FrameAnalyzer()
+        val rOpp = settle(a, myGlowBig) as FrameAnalyzer.Result.Stable
+        assertEquals(HAN, rOpp.bottom)
+        assertEquals(CHO, rOpp.turn)
+
+        // 1) '한수쉼' 8프레임 연속 노출 (>2초): 1프레임 즉시 Stable(HAN), 2..8프레임 Unchanged (절대 NotBoard 금지!)
+        val r1 = a.analyze(occluded)
+        assertTrue("Frame 1 of occluded pass banner must immediately emit Stable, got $r1", r1 is FrameAnalyzer.Result.Stable)
+        assertEquals(HAN, (r1 as FrameAnalyzer.Result.Stable).turn)
+        assertTrue("Stable board must remain uncorrupted", rOpp.board.contentEquals(r1.board))
+        for (i in 2..8) {
+            val ri = a.analyze(occluded)
+            assertTrue("Frame $i of persistent pass banner must emit Unchanged, got $ri", ri is FrameAnalyzer.Result.Unchanged)
+        }
+
+        // 2) 페이드아웃 직후 궁이 잠시 안 읽히는 프레임 2장(fails=1..2 < 8): Transient 유지, NotBoard 금지!
+        val kingHidden = movePiecePatch(myGlowBig, g, 8, 4, 8, 4) // (8,4) 궁을 나무색으로 덮어 board==null 유도
+        repeat(2) {
+            val rt = a.analyze(kingHidden)
+            assertTrue("Fade-out frame must stay Transient (never NotBoard), got $rt", rt is FrameAnalyzer.Result.Transient)
+        }
+
+        // 3) 배너가 완전히 사라진 뒤에도 광원이 내 기물(6,4)에 남지만 HAN 차례 유지!
+        repeat(4) {
+            val rf = a.analyze(myGlowBig)
+            assertTrue("Post-banner frame must stay Unchanged, got $rf", rf is FrameAnalyzer.Result.Unchanged)
+            assertEquals(HAN, a.stableTurn)
+        }
+
+        // 4) 漢 궁이 (9,3)으로 피신한 상태에서 배너가 (7,4)/(8,4)를 가려 rec.board!=null 인 손상 국면이 나오더라도
+        //    손상 없는 stable 국면으로 즉시 Stable(HAN) 전환!
+        val kingMoved = movePiecePatch(myGlowBig, g, 8, 4, 9, 3)
+        val a2 = FrameAnalyzer()
+        val rOpp2 = settle(a2, kingMoved) as FrameAnalyzer.Result.Stable
+        assertEquals(CHO, rOpp2.turn)
+        val occMoved = compositeBannerAtKing(kingMoved, g, banner, anchorRow = 8.0f)
+        val rMovedPass = a2.analyze(occMoved)
+        assertTrue("Pass banner with moved king must emit Stable immediately, got $rMovedPass", rMovedPass is FrameAnalyzer.Result.Stable)
+        assertEquals(HAN, (rMovedPass as FrameAnalyzer.Result.Stable).turn)
+        assertTrue("Returned board must match uncorrupted stable board", rOpp2.board.contentEquals(rMovedPass.board))
     }
 
     @Test fun hudBarFlipSignalsOpponentPassWhenTextWasMissed() {

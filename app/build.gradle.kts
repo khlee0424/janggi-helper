@@ -9,8 +9,8 @@ android {
         applicationId = "com.example.janggi"
         minSdk = 30
         targetSdk = 35
-        versionCode = 12
-        versionName = "4.1"
+        versionCode = 13
+        versionName = "4.2"
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
